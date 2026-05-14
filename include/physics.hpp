@@ -1,0 +1,678 @@
+#pragma once
+
+#include "component.hpp"
+#include "collision.hpp"
+#include "VkCalcium.hpp"
+#include "Thread.hpp"
+#include <glm/glm.hpp>
+#include <vector>
+
+struct InertiaTensorBuilder {
+
+    struct CovarianceIntegrals {
+        float xx = 0, yy = 0, zz = 0;
+        float xy = 0, yz = 0, xz = 0;
+    };
+
+    static void accumulateTet(
+        const glm::vec3& a,
+        const glm::vec3& b,
+        const glm::vec3& c,
+        CovarianceIntegrals& cov,
+        float& totalVolume)
+    {
+        float signedVol = glm::dot(a, glm::cross(b, c)) / 6.0f;
+        totalVolume += signedVol;
+
+        auto diagContrib = [&](float ai, float bi, float ci) -> float {
+            return signedVol / 10.0f *
+                (ai*ai + bi*bi + ci*ci + ai*bi + ai*ci + bi*ci);
+        };
+
+        auto offContrib = [&](float ai, float aj,
+                               float bi, float bj,
+                               float ci, float cj) -> float {
+            return signedVol / 20.0f *
+                (2*ai*aj + 2*bi*bj + 2*ci*cj
+                 + ai*bj + aj*bi
+                 + ai*cj + aj*ci
+                 + bi*cj + bj*ci);
+        };
+
+        cov.xx += diagContrib(a.x, b.x, c.x);
+        cov.yy += diagContrib(a.y, b.y, c.y);
+        cov.zz += diagContrib(a.z, b.z, c.z);
+        cov.xy += offContrib(a.x, a.y, b.x, b.y, c.x, c.y);
+        cov.yz += offContrib(a.y, a.z, b.y, b.z, c.y, c.z);
+        cov.xz += offContrib(a.x, a.z, b.x, b.z, c.x, c.z);
+    }
+
+    static glm::vec3 computeCentreOfMass(const Polytope* collider) {
+        int vertCount       = collider->num_points;
+        const float* pts    = collider->points;
+        glm::vec3 weightedSum(0.0f);
+        float totalVol = 0.0f;
+
+        for (int i = 0; i < vertCount; i += 3) {
+            glm::vec3 a(pts[i*3+0],     pts[i*3+1],     pts[i*3+2]);
+            glm::vec3 b(pts[(i+1)*3+0], pts[(i+1)*3+1], pts[(i+1)*3+2]);
+            glm::vec3 c(pts[(i+2)*3+0], pts[(i+2)*3+1], pts[(i+2)*3+2]);
+
+            float sv = glm::dot(a, glm::cross(b, c)) / 6.0f;
+            weightedSum += sv * (a + b + c) / 4.0f;
+            totalVol    += sv;
+        }
+        return (totalVol != 0.0f) ? weightedSum / totalVol : glm::vec3(0.0f);
+    }
+
+    static glm::mat3 parallelAxisCorrection(
+        const glm::mat3& I, float mass, const glm::vec3& d)
+    {
+        float dSq = glm::dot(d, d);
+        glm::mat3 outerD = glm::outerProduct(d, d);
+        return I - mass * (dSq * glm::mat3(1.0f) - outerD);
+    }
+
+    static glm::mat3 compute(const Polytope* collider, float totalMass) {
+        int vertCount       = collider->num_points;
+        const float* pts    = collider->points;
+
+        CovarianceIntegrals cov;
+        float totalVolume = 0.0f;
+
+        for (int i = 0; i < vertCount; i += 3) {
+            glm::vec3 a(pts[i*3+0],     pts[i*3+1],     pts[i*3+2]);
+            glm::vec3 b(pts[(i+1)*3+0], pts[(i+1)*3+1], pts[(i+1)*3+2]);
+            glm::vec3 c(pts[(i+2)*3+0], pts[(i+2)*3+1], pts[(i+2)*3+2]);
+            accumulateTet(a, b, c, cov, totalVolume);
+        }
+
+        float density = (totalVolume != 0.0f) ? totalMass / totalVolume : 1.0f;
+
+        glm::mat3 I(0.0f);
+        I[0][0] = density * (cov.yy + cov.zz);
+        I[1][1] = density * (cov.xx + cov.zz);
+        I[2][2] = density * (cov.xx + cov.yy);
+        I[0][1] = I[1][0] = -density * cov.xy;
+        I[1][2] = I[2][1] = -density * cov.yz;
+        I[0][2] = I[2][0] = -density * cov.xz;
+
+        glm::vec3 com = computeCentreOfMass(collider);
+        if (glm::length(com) > 1e-6f)
+            I = parallelAxisCorrection(I, totalMass, com);
+
+        return I;
+    }
+};
+
+const glm::vec3 GRAVITY = glm::vec3(0.0f, 4.0f, 0.0f);
+
+struct Rigidbody : public Component {
+
+    float       mass;
+    glm::mat3   inertia_tensor;
+    std::string tag;
+    bool        is_static           = false;
+
+    Rigidbody(Polytope* collider = nullptr,
+              float mass = 1.0f,
+              const std::string& tag = "rigidbody",
+              bool is_static = false)
+        : Component(ComponentType::RIGIDBODY)
+        , mass(mass)
+        , tag(tag)
+    {
+        inertia_tensor = InertiaTensorBuilder::compute(
+            dynamic_cast<Polytope*>(collider), mass);
+    }
+
+    void serialize(std::string& stream) override {
+
+    }
+
+    void deserialize(std::string& stream) override {
+
+    }
+};
+
+// ─── Handle type ──────────────────────────────────────────────────────────────
+// Physics only knows about RbHandle. The game layer maps Entity→RbHandle.
+// This is just an index. No pointer, no virtual dispatch.
+struct RbHandle { uint32_t idx; };
+static constexpr RbHandle INVALID_RB = { UINT32_MAX };
+
+// ─── Hot data: touched every iteration of the solver ─────────────────────────
+// These are the fields that resolveCollision and ode() read/write in hot loops.
+// Keeping them in separate arrays means a 50-iteration solver only streams
+// through the fields it actually uses — not padding or cold data.
+struct RbHot {
+    // Linear
+    glm::vec3 velocity;
+    float     inv_mass;           // precomputed; 0 for static
+
+    // Angular
+    glm::vec3 angular_velocity;
+    float     _pad0;              // keep 16-byte alignment
+
+    // Accumulated this frame (zeroed after ode())
+    glm::vec3 force;
+    float     _pad1;
+
+    glm::vec3 torque;
+    float     _pad2;
+
+    // Split-impulse pseudo-velocities
+    glm::vec3 pseudo_velocity;
+    float     _pad3;
+
+    glm::vec3 pseudo_angular_velocity;
+    float     _pad4;
+};
+// Each RbHot is 80 bytes. A cache line (64B) holds ~0.8 of one, so two
+// cache lines per body in the hot loop — unavoidable given the field count.
+// But critically, we never load mass/tag/collider geometry just to update velocity.
+
+// ─── Warm data: read during constraint setup, not per-iteration ──────────────
+struct RbWarm {
+    glm::quat rotation;           // needed to rotate inertia tensor to world space
+    glm::vec3 position;
+    float     _pad;
+
+    glm::mat3 local_inv_inertia;  // precomputed inverse, body space
+    // World-space inverse inertia is computed on demand:
+    //   R * local_inv_inertia * R^T
+};
+
+// ─── Cold data: set once, almost never read during simulation ─────────────────
+struct RbCold {
+    float       mass;
+    bool        is_static;
+    std::string tag;
+    // Geometry handle (index into a separate geometry store, not a pointer)
+    uint32_t    collider_idx;
+};
+
+// ─── The world: three parallel arrays, same index = same body ─────────────────
+struct PhysicsWorldSoA {
+    std::vector<RbHot>  hot;   // solver touches this 50x per frame
+    std::vector<RbWarm> warm;  // constraint setup touches this once per frame
+    std::vector<RbCold> cold;  // almost never touched during simulation
+    ThreadPool threadPool{std::thread::hardware_concurrency()};
+    uint32_t count = 0;
+
+    RbHandle addBody(float mass, bool is_static,
+                     const glm::vec3& pos, const glm::quat& rot,
+                     const glm::mat3& local_inertia,
+                     uint32_t collider_idx,
+                     const std::string& tag = "")
+    {
+        RbHot h{};
+        h.inv_mass = (is_static || mass <= 0.f) ? 0.f : 1.f / mass;
+
+        RbWarm w{};
+        w.position = pos;
+        w.rotation = rot;
+        w.local_inv_inertia = is_static ? glm::mat3(0.f)
+                                        : glm::inverse(local_inertia);
+
+        RbCold c{};
+        c.mass         = mass;
+        c.is_static    = is_static;
+        c.collider_idx = collider_idx;
+        c.tag          = tag;
+
+        hot.push_back(h);
+        warm.push_back(w);
+        cold.push_back(c);
+
+        return RbHandle{ count++ };
+    }
+
+    // World-space inverse inertia — computed from warm data only.
+    // Inline so the compiler can fuse this into the constraint loop.
+    glm::mat3 worldInvInertia(uint32_t i) const {
+        const RbWarm& w = warm[i];
+        glm::mat3 R = glm::mat3_cast(w.rotation);
+        return R * w.local_inv_inertia * glm::transpose(R);
+    }
+};
+
+// One contact point's accumulated impulses (warm-started across frames).
+struct ContactLambdas {
+    float n  = 0.f;   // normal
+    float t1 = 0.f;   // friction tangent 1
+    float t2 = 0.f;   // friction tangent 2
+    float pn = 0.f;   // pseudo-normal (position correction)
+};
+
+// Everything the solver needs for one pair.
+// No pointers — just indices into PhysicsWorldSoA and geometry store.
+struct CollisionPairData {
+    uint32_t rb_a;           // index into PhysicsWorldSoA
+    uint32_t rb_b;
+
+    // Collision result (filled by broad+narrow phase)
+    glm::vec3 normal         = {};
+    float     depth          = 0.f;
+    bool      colliding      = false;
+
+    // Manifold and warm-start lambdas, parallel arrays
+    std::vector<glm::vec3>      manifold;
+    std::vector<ContactLambdas> lambdas;
+};
+
+static constexpr float PENETRATION_SLOP_OPT   = 0.0f;
+static constexpr float RESTITUTION_OPT        = 0.0f;
+static constexpr float RESTITUTION_THRESH_OPT = 1.0f;
+static constexpr float FRICTION_MU_OPT        = 0.9f;
+static constexpr float PSEUDO_BETA_OPT        = 0.2f;
+
+// ─── Gravity pass ─────────────────────────────────────────────────────────────
+// Before: for each obj → chase Entity* → chase Rigidbody* → applyForce()
+// After:  one tight loop over hot[], no pointers
+inline void applyGravity(PhysicsWorldSoA& world, const glm::vec3& g)
+{
+    // Only touches hot[i].force and hot[i].inv_mass.
+    // The CPU prefetcher sees a stride-1 access over a single array — ideal.
+    for (uint32_t i = 0; i < world.count; ++i) {
+        RbHot& h = world.hot[i];
+        if (h.inv_mass == 0.f) continue;  // static body
+        h.force += g / h.inv_mass;        // F = mg
+    }
+}
+
+// ─── Integration (ODE) pass ────────────────────────────────────────────────────
+// Reads hot[] and warm[], writes both.
+inline void integrateAll(PhysicsWorldSoA& world, float dt)
+{
+    if (dt <= 0.f || dt > 0.1f) return;
+
+    for (uint32_t i = 0; i < world.count; ++i) {
+        RbHot&  h = world.hot[i];
+        RbWarm& w = world.warm[i];
+
+        if (h.inv_mass == 0.f) continue;
+
+        // We need worldInvInertia — this reads warm[i] only.
+        glm::mat3 invI = world.worldInvInertia(i);
+
+        // Integrate velocities
+        h.velocity         += h.force  * h.inv_mass * dt;
+        h.angular_velocity += invI * h.torque       * dt;
+
+        // Integrate position
+        w.position += h.velocity * dt;
+
+        // Integrate rotation
+        auto integrateRot = [&](const glm::vec3& omega) {
+            glm::quat omegaQ(0.f, omega.x, omega.y, omega.z);
+            w.rotation = glm::normalize(
+                w.rotation + 0.5f * omegaQ * w.rotation * dt);
+        };
+        integrateRot(h.angular_velocity);
+
+        // Apply pseudo-velocities (split impulse position correction)
+        w.position += h.pseudo_velocity * dt;
+        integrateRot(h.pseudo_angular_velocity);
+
+        // Zero accumulators
+        h.force                   = glm::vec3(0.f);
+        h.torque                  = glm::vec3(0.f);
+        h.pseudo_velocity         = glm::vec3(0.f);
+        h.pseudo_angular_velocity = glm::vec3(0.f);
+    }
+}
+
+inline void updateEntities(PhysicsWorldSoA& world, std::vector<std::unique_ptr<Entity>>& entities) {
+    for (auto& e : entities) {
+        if(e->getComponent<Rigidbody>() == nullptr) continue;
+        auto body = world.warm[e->rbID];
+        e->transform.setPosition(body.position);
+        e->transform.setRotation(body.rotation);
+    }
+}
+
+struct CellKey {
+    int x, y, z;
+
+    bool operator==(const CellKey& o) const {
+        return x == o.x &&
+                y == o.y &&
+                z == o.z;
+    }
+};
+
+struct CellKeyHasher {
+    std::size_t operator()(const CellKey& k) const {
+        return std::hash<int>()(k.x)
+                ^ (std::hash<int>()(k.y) << 1)
+                ^ (std::hash<int>()(k.z) << 2);
+    }
+};
+
+std::unordered_map<
+    CellKey,
+    std::vector<Entity*>,
+    CellKeyHasher
+> spatialHashMap;
+
+float cellSize = 1.0f;
+
+CellKey computeCellKey(const glm::vec3& p) {
+    return {
+        (int)std::floor(p.x / cellSize),
+        (int)std::floor(p.y / cellSize),
+        (int)std::floor(p.z / cellSize)
+    };
+}
+
+void insertObjectIntoCells(Entity* obj) {
+
+    auto poly = obj->getComponent<Polytope>();
+    if (!poly) return;
+
+    auto he  = poly->getTransformedBoundingBoxHalfExtents();
+    auto cen = poly->pos;
+
+    auto minK = computeCellKey(cen - he);
+    auto maxK = computeCellKey(cen + he);
+
+    for (int x = minK.x; x <= maxK.x; ++x)
+    for (int y = minK.y; y <= maxK.y; ++y)
+    for (int z = minK.z; z <= maxK.z; ++z)
+        spatialHashMap[{x,y,z}].push_back(obj);
+}
+
+void updateSpatialHashMap(std::vector<std::unique_ptr<Entity>>& entities) {
+
+    spatialHashMap.clear();
+
+    for (auto& obj : entities)
+        insertObjectIntoCells(obj.get());
+}
+
+std::vector<Entity*> getPotentialCollisions(Entity* obj) {
+
+    std::unordered_set<Entity*> unique;
+
+    auto poly = obj->getComponent<Polytope>();
+    if (!poly) return {};
+
+    auto he  = poly->getTransformedBoundingBoxHalfExtents();
+    auto cen = poly->pos;
+
+    auto minK = computeCellKey(cen - he);
+    auto maxK = computeCellKey(cen + he);
+
+    for (int x = minK.x - 1; x <= maxK.x + 1; ++x)
+    for (int y = minK.y - 1; y <= maxK.y + 1; ++y)
+    for (int z = minK.z - 1; z <= maxK.z + 1; ++z) {
+
+        auto it = spatialHashMap.find({x,y,z});
+
+        if (it != spatialHashMap.end()) {
+            unique.insert(
+                it->second.begin(),
+                it->second.end()
+            );
+        }
+    }
+
+    return {
+        unique.begin(),
+        unique.end()
+    };
+}
+
+struct PairKey {
+
+    Entity* a;
+    Entity* b;
+
+    PairKey(Entity* A = nullptr,
+            Entity* B = nullptr)
+    {
+        if (A < B) {
+            a = A;
+            b = B;
+        } else {
+            a = B;
+            b = A;
+        }
+    }
+
+    bool operator==(const PairKey& o) const {
+        return a == o.a &&
+                b == o.b;
+    }
+};
+
+struct PairKeyHasher {
+
+    size_t operator()(const PairKey& k) const {
+
+        return std::hash<Entity*>()(k.a)
+                ^ (std::hash<Entity*>()(k.b) << 1);
+    }
+};
+
+// called once every frame to gather all colliding bodies
+std::vector<CollisionPairData> buildCollisionPairs(PhysicsWorldSoA& world, std::vector<std::unique_ptr<Entity>>& entities) {
+    // update spatial hash
+    updateSpatialHashMap(entities);
+    
+    // broadphase collisions gather
+    std::vector<CollisionPairData> activePairs;
+    std::vector<std::pair<Entity*, Entity*>> EntityPairs;
+    std::vector<PairKey> keys;
+    for (auto& obj : entities){
+        if(obj->getComponent<Rigidbody>() == nullptr) continue;
+        auto candidates = getPotentialCollisions(obj.get());
+        for (auto other : candidates) {
+            if(other->getComponent<Rigidbody>() == nullptr) continue;
+            if (obj.get() == other) continue;
+            PairKey key(obj.get(), other);
+            if (std::find(keys.begin(), keys.end(), key) != keys.end())
+                continue;
+            keys.push_back(key);
+            CollisionPairData cp;
+            cp.rb_a = obj->rbID;
+            cp.rb_b = other->rbID;
+            activePairs.push_back(cp);
+            EntityPairs.emplace_back(obj.get(), other);
+        }
+    }
+
+    // narrowphase collision detection
+    const size_t n      = activePairs.size();
+    const size_t nT     = std::thread::hardware_concurrency();
+    const size_t chunk  = (n + nT - 1) / nT;
+
+    std::vector<std::future<void>> futures;
+    futures.reserve(nT);
+
+    for (size_t t = 0; t < nT && t * chunk < n; ++t) {
+        size_t s = t * chunk;
+        size_t e = std::min(s + chunk, n);
+
+        // Capture by pointer — vectors won't reallocate from here on.
+        // s, e, t captured by value (they're loop locals).
+        futures.push_back(world.threadPool.enqueue(
+            [s, e,
+             pairsPtr   = activePairs.data(),    // raw ptr: no shared ownership
+             entPairsPtr = EntityPairs.data()]()  // read-only in all threads
+            {
+                for (size_t i = s; i < e; ++i) {
+                    gCollisionResult result{};
+
+                    Polytope* polyA = entPairsPtr[i].first ->getComponent<Polytope>();
+                    Polytope* polyB = entPairsPtr[i].second->getComponent<Polytope>();
+
+                    if (gjk(polyA, polyB, &result)) {
+                        CollisionPairData& cp = pairsPtr[i];
+                        cp.colliding = true;
+                        cp.depth     = result.penetrationDepth;
+                        cp.normal    = result.collisionNormal;
+
+                        size_t oldSize = cp.manifold.size();
+                        size_t newSize = result.manifold.size();
+                        cp.manifold   = std::move(result.manifold);
+
+                        if (newSize != oldSize)
+                            cp.lambdas.resize(newSize);
+                        // equal: warm-start lambdas untouched
+
+                    } else {
+                        CollisionPairData& cp = pairsPtr[i];
+                        cp.colliding = false;
+                        cp.manifold.clear();
+                        cp.lambdas.clear();
+                    }
+                }
+            }
+        ));
+    }
+
+    for (auto& f : futures)
+        f.get();  // barrier — all GJK tests done before we return
+    
+    return activePairs;
+}
+
+static void buildTangentBasisOPT(const glm::vec3& n,
+                               glm::vec3& t1,
+                               glm::vec3& t2)
+{
+    glm::vec3 helper = (std::abs(n.x) > 0.9f)
+                       ? glm::vec3(0.0f, 1.0f, 0.0f)
+                       : glm::vec3(1.0f, 0.0f, 0.0f);
+    t1 = glm::normalize(glm::cross(n, helper));
+    t2 = glm::cross(n, t1);
+}
+
+// ─── Constraint solver ────────────────────────────────────────────────────────
+// This is called 50 times per frame. It must touch nothing but arrays.
+// No getComponent, no owner->transform, no virtual calls.
+inline void solveVelocityConstraints(
+    PhysicsWorldSoA&                     world,
+    std::vector<CollisionPairData>&      pairs,
+    float                                dt)
+{
+    for (auto& pair : pairs) {
+        if (!pair.colliding) continue;
+
+        uint32_t ia = pair.rb_a;
+        uint32_t ib = pair.rb_b;
+
+        RbHot&  ha = world.hot[ia];
+        RbHot&  hb = world.hot[ib];
+        // We only need warm for worldInvInertia, computed once per pair per iteration:
+        glm::mat3 invIA = world.worldInvInertia(ia);
+        glm::mat3 invIB = world.worldInvInertia(ib);
+
+        const glm::vec3& n = pair.normal;
+        glm::vec3 t1, t2;
+        // (buildTangentBasis unchanged)
+        buildTangentBasisOPT(n, t1, t2);
+
+        for (size_t ci = 0; ci < pair.manifold.size(); ++ci) {
+            const glm::vec3& cp = pair.manifold[ci];
+            ContactLambdas&  lm = pair.lambdas[ci];
+
+            glm::vec3 rA = cp - world.warm[ia].position;
+            glm::vec3 rB = cp - world.warm[ib].position;
+
+            // Effective mass computation — same math, no pointer chasing
+            auto effInvMass = [&](float invM, const glm::mat3& invI,
+                                  const glm::vec3& r, const glm::vec3& axis) {
+                glm::vec3 rxa = glm::cross(r, axis);
+                return invM + glm::dot(invI * rxa, rxa);
+            };
+
+            float k_n = effInvMass(ha.inv_mass, invIA, rA, n)
+                      + effInvMass(hb.inv_mass, invIB, rB, n);
+            if (k_n < 1e-7f) continue;
+
+            // ── Pass 1: velocity ────────────────────────────────────────────
+            {
+                glm::vec3 vA = ha.velocity + glm::cross(ha.angular_velocity, rA);
+                glm::vec3 vB = hb.velocity + glm::cross(hb.angular_velocity, rB);
+                float vRel_n = glm::dot(vA - vB, n);
+
+                if (vRel_n < 0.f) {
+                    float e        = (std::abs(vRel_n) > RESTITUTION_THRESH_OPT)
+                                     ? RESTITUTION_OPT : 0.f;
+                    float rhs      = -(1.f + e) * vRel_n;
+                    float lNew     = std::max(lm.n + rhs / k_n, 0.f);
+                    float dL       = lNew - lm.n;
+                    lm.n           = lNew;
+
+                    glm::vec3 J    = dL * n;
+                    // Direct array writes — no applyImpulse() virtual call
+                    ha.velocity         += J  * ha.inv_mass;
+                    ha.angular_velocity += invIA * glm::cross(rA,  J);
+                    hb.velocity         -= J  * hb.inv_mass;
+                    hb.angular_velocity -= invIB * glm::cross(rB,  J);
+
+                    // Friction
+                    auto solveFriction = [&](const glm::vec3& t, float& lt) {
+                        glm::vec3 vA2 = ha.velocity + glm::cross(ha.angular_velocity, rA);
+                        glm::vec3 vB2 = hb.velocity + glm::cross(hb.angular_velocity, rB);
+                        float vt  = glm::dot(vA2 - vB2, t);
+                        float k_t = effInvMass(ha.inv_mass, invIA, rA, t)
+                                  + effInvMass(hb.inv_mass, invIB, rB, t);
+                        if (k_t < 1e-7f) return;
+                        float maxF = FRICTION_MU_OPT * lm.n;
+                        float lNew = glm::clamp(lt - vt / k_t, -maxF, maxF);
+                        float dL   = lNew - lt;
+                        lt         = lNew;
+                        glm::vec3 Jt = dL * t;
+                        ha.velocity         += Jt  * ha.inv_mass;
+                        ha.angular_velocity += invIA * glm::cross(rA,  Jt);
+                        hb.velocity         -= Jt  * hb.inv_mass;
+                        hb.angular_velocity -= invIB * glm::cross(rB,  Jt);
+                    };
+
+                    solveFriction(t1, lm.t1);
+                    solveFriction(t2, lm.t2);
+                }
+            }
+
+            // ── Pass 2: position (pseudo-impulse) ───────────────────────────
+            {
+                float C = pair.depth - PENETRATION_SLOP_OPT;
+                if (C > 0.f) {
+                    glm::vec3 pvA = ha.pseudo_velocity
+                                  + glm::cross(ha.pseudo_angular_velocity, rA);
+                    glm::vec3 pvB = hb.pseudo_velocity
+                                  + glm::cross(hb.pseudo_angular_velocity, rB);
+                    float pvRel   = glm::dot(pvA - pvB, n);
+                    float bias    = PSEUDO_BETA_OPT / dt * C;
+                    float pLNew   = std::max(lm.pn + (bias - pvRel) / k_n, 0.f);
+                    float dpL     = pLNew - lm.pn;
+                    lm.pn         = pLNew;
+
+                    glm::vec3 pJ  = dpL * n;
+                    ha.pseudo_velocity         += pJ  * ha.inv_mass;
+                    ha.pseudo_angular_velocity += invIA * glm::cross(rA,  pJ);
+                    hb.pseudo_velocity         -= pJ  * hb.inv_mass;
+                    hb.pseudo_angular_velocity -= invIB * glm::cross(rB,  pJ);
+                }
+            }
+        }
+    }
+}
+void update(PhysicsWorldSoA& world, std::vector<std::unique_ptr<Entity>>& entities, float dt) {
+    for (auto& e : entities) {
+        if(e->getComponent<Polytope>() != nullptr) {
+            updatePolytope(*e->getComponent<Polytope>());
+        }
+    }
+    applyGravity(world, glm::vec3(0.0f, 5.0f, 0.0f));
+    auto pairs = buildCollisionPairs(world, entities);
+    for (int i = 0; i < 50; i++){
+        solveVelocityConstraints(world, pairs, dt);
+    }
+    integrateAll(world, dt);
+    updateEntities(world, entities);
+}
