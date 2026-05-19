@@ -84,6 +84,7 @@ int calcium_device_initialization(Init* init, GLFWwindow* window, VkSurfaceKHR& 
 
     VkPhysicalDeviceFeatures core_features = {};
     core_features.shaderInt64 = VK_TRUE;
+    core_features.fillModeNonSolid = VK_TRUE;
 
     std::cout << "Selecting physical device...\n";
     vkb::PhysicalDeviceSelector phys_device_selector(init->instance);  
@@ -1042,7 +1043,7 @@ struct HUDPipeline : public Pipeline {
         addShaderModule(fragmentPath, VK_SHADER_STAGE_FRAGMENT_BIT);
         addPushConstant(sizeof(HUDPushConst), 0, VK_SHADER_STAGE_VERTEX_BIT);
 
-        addImageArray(1000);
+        addImageArray(1000); // quad textures inside of bindless texture array
 
         initialize();
     }
@@ -1207,11 +1208,197 @@ struct HUDPipeline : public Pipeline {
     }
 };
 
+struct GizmoPushConst {
+    glm::mat4 model; // full mvp matrix
+    VkDeviceAddress uniformBuffer;
+    glm::vec4 color;
+    int positionOffset;
+    int uvOffset;
+    int normalOffset;
+	int indexOffset;
+};
+
+struct GizmoPipeline : public Pipeline {
+
+    GizmoPipeline(const std::string& vertexPath, const std::string& fragmentPath, Swapchain* swapchain, Allocator* allocator) : Pipeline(swapchain, allocator) {
+        addShaderModule(vertexPath, VK_SHADER_STAGE_VERTEX_BIT);
+        addShaderModule(fragmentPath, VK_SHADER_STAGE_FRAGMENT_BIT);
+        addPushConstant(sizeof(GizmoPushConst), 0, VK_SHADER_STAGE_VERTEX_BIT);
+
+        initialize();
+    }
+
+    void createRenderPassNoFB() override {
+        VkAttachmentDescription color_attachment = {};
+        color_attachment.format = swapchain->swapchain.image_format;
+        color_attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+        color_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        color_attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        color_attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        color_attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        color_attachment.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        color_attachment.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+        VkAttachmentReference color_attachment_ref = {};
+        color_attachment_ref.attachment = 0;
+        color_attachment_ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+        VkSubpassDescription subpass = {};
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.colorAttachmentCount = 1;
+        subpass.pColorAttachments = &color_attachment_ref;
+
+        VkSubpassDependency dependency = {};
+        dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
+        dependency.dstSubpass = 0;
+        dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dependency.srcAccessMask = 0;
+        dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+        VkRenderPassCreateInfo render_pass_info = {};
+        render_pass_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        render_pass_info.attachmentCount = 1;
+        render_pass_info.pAttachments = &color_attachment;
+        render_pass_info.subpassCount = 1;
+        render_pass_info.pSubpasses = &subpass;
+        render_pass_info.dependencyCount = 1;
+        render_pass_info.pDependencies = &dependency;
+
+        if (allocator->init->disp.createRenderPass(&render_pass_info, nullptr, &renderPass) != VK_SUCCESS) {
+            std::cout << "failed to create render pass\n";
+        }
+    }
+
+    void createPipeline() override {
+		VkGraphicsPipelineCreateInfo pipelineInfo = {};
+		pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+		pipelineInfo.stageCount = shaders.size();
+
+		std::vector<VkPipelineShaderStageCreateInfo> shaderStages(shaders.size());
+		for (size_t i = 0; i < shaders.size(); ++i) {
+			shaderStages[i] = shader_stages[i];
+		}
+		pipelineInfo.pStages = shaderStages.data();
+
+        // No vertex input state needed
+        VkPipelineVertexInputStateCreateInfo vertexInputInfo = {};
+        vertexInputInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        vertexInputInfo.vertexBindingDescriptionCount = 0; // No bindings
+        vertexInputInfo.pVertexBindingDescriptions = nullptr; // No binding descriptions
+        vertexInputInfo.vertexAttributeDescriptionCount = 0; // No attributes
+        vertexInputInfo.pVertexAttributeDescriptions = nullptr; // No attribute descriptions
+
+        pipelineInfo.pVertexInputState = &vertexInputInfo;
+        
+		// Input Assembly
+		VkPipelineInputAssemblyStateCreateInfo inputAssembly = {};
+		inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+		inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+		inputAssembly.primitiveRestartEnable = VK_FALSE;
+		pipelineInfo.pInputAssemblyState = &inputAssembly;
+		
+        VkViewport viewport = {};
+        viewport.x = 0.0f;
+        viewport.y = 0.0f;
+        viewport.width = (float)swapchain->width;
+        viewport.height = (float)swapchain->height;
+        viewport.minDepth = 0.0f;
+        viewport.maxDepth = 1.0f;
+
+        VkRect2D scissor = {};
+        scissor.offset = { 0, 0 };
+        scissor.extent = swapchain->swapchain.extent;
+
+        VkPipelineViewportStateCreateInfo viewport_state = {};
+        viewport_state.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        viewport_state.viewportCount = 1;
+        viewport_state.pViewports = &viewport;
+        viewport_state.scissorCount = 1;
+        viewport_state.pScissors = &scissor;
+
+        VkPipelineRasterizationStateCreateInfo rasterizer = {};
+        rasterizer.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rasterizer.depthClampEnable = VK_FALSE;
+        rasterizer.rasterizerDiscardEnable = VK_FALSE;
+        rasterizer.polygonMode = VK_POLYGON_MODE_LINE;
+        rasterizer.lineWidth = 1.0f;
+        rasterizer.cullMode = VK_CULL_MODE_NONE;
+        rasterizer.frontFace = VK_FRONT_FACE_CLOCKWISE;
+        rasterizer.depthBiasEnable = VK_FALSE;
+
+        VkPipelineMultisampleStateCreateInfo multisampling = {};
+        multisampling.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        multisampling.sampleShadingEnable = VK_FALSE;
+        multisampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+        VkPipelineColorBlendAttachmentState colorBlendAttachment = {};
+        colorBlendAttachment.colorWriteMask =
+            VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        colorBlendAttachment.blendEnable = VK_FALSE;
+
+        VkPipelineColorBlendStateCreateInfo color_blending = {};
+        color_blending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        color_blending.logicOpEnable = VK_FALSE;
+        color_blending.logicOp = VK_LOGIC_OP_COPY;
+        color_blending.attachmentCount = 1;
+        color_blending.pAttachments = &colorBlendAttachment;
+        color_blending.blendConstants[0] = 0.0f;
+        color_blending.blendConstants[1] = 0.0f;
+        color_blending.blendConstants[2] = 0.0f;
+        color_blending.blendConstants[3] = 0.0f;
+
+        std::vector<VkDynamicState> dynamic_states = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+
+        VkPipelineDynamicStateCreateInfo dynamic_info = {};
+        dynamic_info.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+        dynamic_info.dynamicStateCount = static_cast<uint32_t>(dynamic_states.size());
+        dynamic_info.pDynamicStates = dynamic_states.data();
+
+        // Depth testing disabled — Gizmo always renders on top
+        VkPipelineDepthStencilStateCreateInfo depthStencil = {};
+        depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+        depthStencil.depthTestEnable = VK_FALSE;
+        depthStencil.depthWriteEnable = VK_FALSE;
+        depthStencil.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+        depthStencil.depthBoundsTestEnable = VK_FALSE;
+        depthStencil.stencilTestEnable = VK_FALSE;
+        depthStencil.front = {};
+        depthStencil.back = {};
+
+        VkGraphicsPipelineCreateInfo pipeline_info = {};
+        pipeline_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        pipeline_info.stageCount = shaderStages.size();
+        pipeline_info.pStages = shaderStages.data();
+        pipeline_info.pVertexInputState = &vertexInputInfo;
+        pipeline_info.pInputAssemblyState = &inputAssembly;
+        pipeline_info.pViewportState = &viewport_state;
+        pipeline_info.pRasterizationState = &rasterizer;
+        pipeline_info.pMultisampleState = &multisampling;
+        pipeline_info.pColorBlendState = &color_blending;
+        pipeline_info.pDynamicState = &dynamic_info;
+        pipeline_info.pDepthStencilState = &depthStencil;
+        pipeline_info.layout = layout;
+        pipeline_info.renderPass = renderPass;
+        pipeline_info.subpass = 0;
+        pipeline_info.basePipelineHandle = VK_NULL_HANDLE;
+
+        if (allocator->init->disp.createGraphicsPipelines(VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &pipeline) != VK_SUCCESS) {
+            std::cout << "failed to create pipline\n";
+        }
+
+        for (auto& shader : shaders) {
+            allocator->init->disp.destroyShaderModule(shader, nullptr);
+        }
+	}
+};
+
 // main graphics pipeline that uses the depth pipeline as a previous pipeline to read depth images from
 // root of the pipeline graph
 struct GraphicsPipeline : public Pipeline {
 
     std::unique_ptr<HUDPipeline> hudPipeline;
+    std::unique_ptr<GizmoPipeline> gizmoPipeline;
 
     GraphicsPipeline(const std::string& vertexPath, const std::string& fragmentPath, Swapchain* swapchain, Allocator* allocator) :Pipeline(swapchain, allocator) {
 
@@ -1228,6 +1415,12 @@ struct GraphicsPipeline : public Pipeline {
             "compiled_shaders/hud.vert.spv",
             "compiled_shaders/hud.frag.spv",
             swapchain, allocator
+        );
+
+        gizmoPipeline = std::make_unique<GizmoPipeline>(
+            "compiled_shaders/gizmo.vert.spv",
+            "compiled_shaders/gizmo.frag.spv",
+            swapchain, allocator 
         );
 
 		addImage(pPreviousPipeline->framebuffer->attachments[0].attachments[0]->image); // add depth image to this pipeline (in this case, it's set = 0, binding = 0)
@@ -1661,6 +1854,8 @@ struct Entity {
     std::vector<std::unique_ptr<Component>> components;
     std::string ID;
     uint32_t rbID; // rigidbody ID
+    bool is_gizmo = false;
+    glm::vec4 gizmoColor = glm::vec4(1.0f);
 
     Entity(glm::vec3 position, glm::quat rotation, glm::vec3 scale, bool useBuiltInTransform, const std::string& id)
         : transform(position, rotation, scale), ID(id) {
@@ -1977,18 +2172,56 @@ struct Scene {
         
         for (int i = 0; i < entities.size(); i++) {
 			auto& entity = entities[i];
-            entity->update();
-            pushConst.model = camera.GetProjectionMatrix(height, width, FOV) * camera.GetViewMatrix() * entity->transform.model;
-            pushConst.materialIndex = textures[entity->getComponent<Mesh>()->material.texPath]; // index of the material used by the entity;
+            if(!entity->is_gizmo){
+                entity->update();
+                pushConst.model = camera.GetProjectionMatrix(height, width, FOV) * camera.GetViewMatrix() * entity->transform.model;
+                pushConst.materialIndex = textures[entity->getComponent<Mesh>()->material.texPath]; // index of the material used by the entity;
+    
+                uint32_t idx = meshes[entity->getComponent<Mesh>()->filePath];
+                pushConst.positionOffset = positionPool->buffers[idx].elementOffset;
+                pushConst.uvOffset = uvPool->buffers[idx].elementOffset;
+                pushConst.normalOffset = normalPool->buffers[idx].elementOffset;
+                pushConst.indexOffset = packedIndexPool->buffers[idx].elementOffset;
+    
+                allocator->init->disp.cmdPushConstants(commandBuffer, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(PushConst), &pushConst);
+                allocator->init->disp.cmdDraw(commandBuffer, packedIndexPool->buffers[idx].numElements, 1, 0, 0);
+            }
+        }
+    };
 
-            uint32_t idx = meshes[entity->getComponent<Mesh>()->filePath];
-            pushConst.positionOffset = positionPool->buffers[idx].elementOffset;
-			pushConst.uvOffset = uvPool->buffers[idx].elementOffset;
-			pushConst.normalOffset = normalPool->buffers[idx].elementOffset;
-			pushConst.indexOffset = packedIndexPool->buffers[idx].elementOffset;
-
-            allocator->init->disp.cmdPushConstants(commandBuffer, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(PushConst), &pushConst);
-            allocator->init->disp.cmdDraw(commandBuffer, packedIndexPool->buffers[idx].numElements, 1, 0, 0);
+    void renderGizmo(VkCommandBuffer& commandBuffer, int width, int height) {
+        
+        if (updateUnfiforms) {
+            UniformBuf uniformsData = {};
+		    uniformsData.indices = packedIndexPool->getBufferAddress();
+		    uniformsData.positions = positionPool->getBufferAddress();
+		    uniformsData.uvs = uvPool->getBufferAddress();
+		    uniformsData.normals = normalPool->getBufferAddress();
+            uniformsData.lights = pointLights->getBufferAddress();
+			std::vector<UniformBuf> uniformsDataVec(1, uniformsData);
+            uniforms->alloc(uniformsDataVec);
+            uniforms->getBufferAddress();
+            updateUnfiforms = false;
+        }
+		
+        GizmoPushConst pushConst = {};
+		pushConst.uniformBuffer = uniforms->getBufferAddress();
+        
+        for (int i = 0; i < entities.size(); i++) {
+			auto& entity = entities[i];
+            if(entity->is_gizmo){
+                entity->update();
+                pushConst.model = camera.GetProjectionMatrix(height, width, FOV) * camera.GetViewMatrix() * entity->transform.model;
+                pushConst.color = entity->gizmoColor;
+                uint32_t idx = meshes[entity->getComponent<Mesh>()->filePath];
+                pushConst.positionOffset = positionPool->buffers[idx].elementOffset;
+                pushConst.uvOffset = uvPool->buffers[idx].elementOffset;
+                pushConst.normalOffset = normalPool->buffers[idx].elementOffset;
+                pushConst.indexOffset = packedIndexPool->buffers[idx].elementOffset;
+    
+                allocator->init->disp.cmdPushConstants(commandBuffer, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(PushConst), &pushConst);
+                allocator->init->disp.cmdDraw(commandBuffer, packedIndexPool->buffers[idx].numElements, 1, 0, 0);
+            }
         }
     };
 
@@ -2085,6 +2318,7 @@ struct Engine {
 	std::vector<VkCommandBuffer> secondaryCmdBufs;
 	std::vector<VkCommandBuffer> secondaryCmdBufsDepth;
     std::vector<VkCommandBuffer> secondaryCmdBufsHUD;
+    std::vector<VkCommandBuffer> secondaryCmdBufsGizmo;
 
     std::vector<VkSemaphore> availiables;
     std::vector<VkSemaphore> finishes;
@@ -2225,7 +2459,6 @@ struct Engine {
         auto queueFamilyIndexOpt = init.device.get_queue_index(vkb::QueueType::graphics);
         if (!queueFamilyIndexOpt.has_value()) {
             std::cout << "Failed to get graphics queue family index\n";
-            // You may want to handle this error more robustly
             pool_info.queueFamilyIndex = 0;
         } else {
             pool_info.queueFamilyIndex = queueFamilyIndexOpt.value();
@@ -2271,13 +2504,23 @@ struct Engine {
 			throw std::runtime_error("couldn't allocate secondary cmd bufs");
 		}
 
-        secondaryCmdBufsHUD.resize(framebuffers.size());
+        secondaryCmdBufsGizmo.resize(framebuffers.size());
 		VkCommandBufferAllocateInfo allocInfo4 = {};
 		allocInfo4.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
 		allocInfo4.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
 		allocInfo4.commandPool = commandPool;
-		allocInfo4.commandBufferCount = (uint32_t)secondaryCmdBufsHUD.size();
-		if (init.disp.allocateCommandBuffers(&allocInfo4, secondaryCmdBufsHUD.data()) != VK_SUCCESS) {
+		allocInfo4.commandBufferCount = (uint32_t)secondaryCmdBufsGizmo.size();
+		if (init.disp.allocateCommandBuffers(&allocInfo4, secondaryCmdBufsGizmo.data()) != VK_SUCCESS) {
+			throw std::runtime_error("couldn't allocate secondary cmd bufs");
+		}
+
+        secondaryCmdBufsHUD.resize(framebuffers.size());
+		VkCommandBufferAllocateInfo allocInfo5 = {};
+		allocInfo5.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+		allocInfo5.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+		allocInfo5.commandPool = commandPool;
+		allocInfo5.commandBufferCount = (uint32_t)secondaryCmdBufsHUD.size();
+		if (init.disp.allocateCommandBuffers(&allocInfo5, secondaryCmdBufsHUD.data()) != VK_SUCCESS) {
 			throw std::runtime_error("couldn't allocate secondary cmd bufs");
 		}
     }
@@ -2345,6 +2588,27 @@ struct Engine {
         init.disp.endCommandBuffer(secondaryCmdBufs[imageIndex]);
 
         // ----------------------------------------------------------------
+        // Gizmo Secondary - writes directly into swapchain framebuffer
+        // ----------------------------------------------------------------
+        VkCommandBufferInheritanceInfo inheritanceInfoGizmo = {};
+        inheritanceInfoGizmo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+        inheritanceInfoGizmo.renderPass = pipeline->gizmoPipeline->renderPass;
+        inheritanceInfoGizmo.framebuffer = framebuffers[imageIndex];
+
+        VkCommandBufferBeginInfo beginInfoGizmo = {};
+        beginInfoGizmo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        beginInfoGizmo.flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+        beginInfoGizmo.pInheritanceInfo = &inheritanceInfoGizmo;
+
+        init.disp.beginCommandBuffer(secondaryCmdBufsGizmo[imageIndex], &beginInfoGizmo);
+        init.disp.cmdSetViewport(secondaryCmdBufsGizmo[imageIndex], 0, 1, &viewport);
+        init.disp.cmdSetScissor(secondaryCmdBufsGizmo[imageIndex], 0, 1, &scissor);
+        init.disp.cmdBindPipeline(secondaryCmdBufsGizmo[imageIndex], VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->gizmoPipeline->pipeline);
+        //pipeline->gizmoPipeline->bindDescSets(secondaryCmdBufsGizmo[imageIndex]);
+        scene->renderGizmo(secondaryCmdBufsGizmo[imageIndex], width, height);
+        init.disp.endCommandBuffer(secondaryCmdBufsGizmo[imageIndex]);
+
+        // ----------------------------------------------------------------
         // HUD secondary — writes directly into the swapchain framebuffer
         // ----------------------------------------------------------------
         VkCommandBufferInheritanceInfo inheritanceInfoHUD = {};
@@ -2385,7 +2649,18 @@ struct Engine {
         info.renderPass      = pipeline->renderPass;
         pipeline->render(commandBuffers[imageIndex], secondaryCmdBufs[imageIndex], info);
 
-        // 3. HUD pass — no clear, loadOp LOAD preserves the geometry underneath
+        // 3. Gizmo pass - no clear, loadOp LOAD preserves the geometry underneath
+        VkRenderPassBeginInfo gizmoInfo = {};
+        gizmoInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        gizmoInfo.framebuffer     = framebuffers[imageIndex]; // same swapchain FB
+        gizmoInfo.clearValueCount = 0;                        // no clear — LOAD_OP_LOAD
+        gizmoInfo.pClearValues    = nullptr;
+        gizmoInfo.renderArea.offset = { 0, 0 };
+        gizmoInfo.renderArea.extent = swapchain.swapchain.extent;
+        gizmoInfo.renderPass      = pipeline->gizmoPipeline->renderPass;
+        pipeline->gizmoPipeline->render(commandBuffers[imageIndex], secondaryCmdBufsGizmo[imageIndex], gizmoInfo);
+
+        // 4. HUD pass — no clear, loadOp LOAD preserves the geometry underneath
         VkRenderPassBeginInfo hudInfo = {};
         hudInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
         hudInfo.framebuffer     = framebuffers[imageIndex]; // same swapchain FB

@@ -216,31 +216,32 @@ int main(void) {
 
         update(pwSOA, engine.scene->entities, engine.deltaTime);
 
-        //if(engine.isKeyPressed(GLFW_KEY_M)){
-        //    count++;
-        //    auto cloneCube = std::make_unique<Entity>(glm::vec3(1.0f, 1.0f, 1.0f), glm::quat(glm::vec3(45.0f)), glm::vec3(1.0f), true, "cube_clone_" + std::to_string(count));
-        //    
-        //    auto cloneMesh = std::make_unique<Mesh>();
-        //    std::string modelPath;
-        //    switch ((count - 1) % 4) {
-        //        case 0: modelPath = "Capsule.obj"; LoadOBJMesh("Capsule.obj", vertices, indices); break;
-        //        //case 1: modelPath = "Cone.obj"; LoadOBJMesh("Cone.obj", vertices, indices); break;
-        //        case 2: modelPath = "icosphere.obj"; LoadOBJMesh("icosphere.obj", vertices, indices); break;
-        //        default: modelPath = "cube.obj"; LoadOBJMesh("cube.obj", vertices, indices); break;
-        //    }
-        //    auto clonePolytope = buildConvexHull(vertices);
-        //    cloneMesh->setModelPath(modelPath);
-        //    cloneMesh->material.loadTexture("bricks.jpg");
-        //    cloneCube->addComponent(cloneMesh);
-        //    auto cloneRigidbody = std::make_unique<Rigidbody>(clonePolytope.get());
-        //    auto cloneSc = std::make_unique<SphereCollider>(1.0f);
-        //    cloneCube->addComponent(cloneSc);
-        //    cloneCube->rbID = pwSOA.warm.size();
-        //    pwSOA.addBody(cloneRigidbody->mass, cloneRigidbody->is_static, cloneCube->transform.getPosition(), cloneCube->transform.getRotation(), cloneRigidbody->inertia_tensor, 0, cloneRigidbody->tag);
-        //    cloneCube->addComponent(clonePolytope);
-        //    cloneCube->addComponent(cloneRigidbody);
-        //    engine.scene->addEntity(cloneCube);
-        //}
+        if(engine.isKeyPressed(GLFW_KEY_M)){
+            count++;
+            auto cloneCube = std::make_unique<Entity>(glm::vec3(1.0f, 1.0f, 1.0f), glm::quat(glm::vec3(45.0f)), glm::vec3(1.0f), true, "cube_clone_" + std::to_string(count));
+            cloneCube->is_gizmo = true;
+            cloneCube->gizmoColor = glm::vec4(1.0f, 1.0f, 1.0f, 0.0f);
+            auto cloneMesh = std::make_unique<Mesh>();
+            std::string modelPath;
+            switch ((count - 1) % 4) {
+                case 0: modelPath = "Capsule.obj"; LoadOBJMesh("Capsule.obj", vertices, indices); break;
+                //case 1: modelPath = "Cone.obj"; LoadOBJMesh("Cone.obj", vertices, indices); break;
+                case 2: modelPath = "icosphere.obj"; LoadOBJMesh("icosphere.obj", vertices, indices); break;
+                default: modelPath = "cube.obj"; LoadOBJMesh("cube.obj", vertices, indices); break;
+            }
+            auto clonePolytope = buildConvexHull(vertices);
+            cloneMesh->setModelPath(modelPath);
+            cloneMesh->material.loadTexture("bricks.jpg");
+            cloneCube->addComponent(cloneMesh);
+            auto cloneRigidbody = std::make_unique<Rigidbody>(clonePolytope.get());
+            auto cloneSc = std::make_unique<SphereCollider>(1.0f);
+            cloneCube->addComponent(cloneSc);
+            cloneCube->rbID = pwSOA.warm.size();
+            pwSOA.addBody(cloneRigidbody->mass, cloneRigidbody->is_static, cloneCube->transform.getPosition(), cloneCube->transform.getRotation(), cloneRigidbody->inertia_tensor, 0, cloneRigidbody->tag);
+            cloneCube->addComponent(clonePolytope);
+            cloneCube->addComponent(cloneRigidbody);
+            engine.scene->addEntity(cloneCube);
+        }
 
         if (engine.isMouseButtonPressed(GLFW_MOUSE_BUTTON_1)) {
 			m.activateMoveMode();

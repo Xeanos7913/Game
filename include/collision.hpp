@@ -85,10 +85,10 @@ struct Polytope : Component {
         PolyPlane worldPlane;
         
         // Get the inverse transpose of the model matrix for correct normal transformation
-        worldPlane.normal = matRS_inverse * localPlane.normal;
+        worldPlane.normal = glm::normalize(glm::transpose(glm::inverse(glm::mat3(owner->transform.model))) * localPlane.normal);
         
         // Transform the point on the plane into world space
-        worldPlane.point = matRS * localPlane.point;
+        worldPlane.point = glm::vec3(owner->transform.model * glm::vec4(localPlane.point, 1.0f));
         
         return worldPlane;
     }
@@ -99,7 +99,7 @@ struct Polytope : Component {
         if (faceIndex >= 0 && faceIndex < plane_neighbors.size()) {
             worldNeighbors.reserve(plane_neighbors[faceIndex].size());
             for (const auto& localNeighbor : plane_neighbors[faceIndex]) {
-                worldNeighbors.push_back((localNeighbor));
+                worldNeighbors.push_back(toWorldSpace(localNeighbor));
             }
         }
         return worldNeighbors;
@@ -955,7 +955,6 @@ std::vector<glm::vec3> clipFaceAgainstReference(const PolygonalFace& incidentFac
     const float epsilon = 0.001f;
 
     for (int i = 0; i < referenceCollider.faces.size(); i++) {
-
         auto face = getFaceByIndex(referenceCollider, i);
 
         glm::vec3 n = face.getFaceNormal();
