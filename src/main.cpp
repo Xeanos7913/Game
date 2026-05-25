@@ -109,6 +109,7 @@ int main(void) {
 
     int count = 0;
 
+    // simple rigidbody
     auto cube = std::make_unique<Entity>(glm::vec3(1.0f, 1.0f, 1.0f), glm::quat(glm::vec3(45.0f)), glm::vec3(1.0f), true, "cube");
     auto polytope = buildConvexHull(vertices);
     auto mesh = std::make_unique<Mesh>();
@@ -122,6 +123,7 @@ int main(void) {
     cube->addComponent(sc1);
     engine.scene->addEntity(cube);
 
+    // cube1 is the ground
     auto cube1 = std::make_unique<Entity>(glm::vec3(1.0f, 15.0f, 1.0f), glm::quat(glm::vec3(0.0f)), glm::vec3(50.0f, 1.0f, 50.0f), true, "cube1");
     auto polytope1 = buildConvexHull(vertices);
     auto mesh1 = std::make_unique<Mesh>();
@@ -183,6 +185,82 @@ int main(void) {
             pwSOA.addBody(rb->mass, rb->is_static, e->transform.getPosition(), e->transform.getRotation(), rb->inertia_tensor, 0, rb->tag);
         }
     }
+
+    // ── Rope parameters ──────────────────────────────────────────────────────────
+    const int   SEGMENT_COUNT   = 10;
+    const float SEGMENT_LENGTH  = 1.1f;
+    const float SEGMENT_MASS    = 1.0f;
+    const glm::vec3 ROPE_START  = glm::vec3(0.f, 10.f, 0.f);
+
+    // ── Build segment meshes and rigidbodies ─────────────────────────────────────
+    std::vector<RbHandle> ropeHandles;
+
+    for (int i = 0; i < SEGMENT_COUNT; ++i) {
+
+        glm::vec3 pos = ROPE_START + glm::vec3(0.f, -i * SEGMENT_LENGTH, 0.f);
+        bool isStatic = (i == 0);  // pin the top segment
+
+        auto seg = std::make_unique<Entity>(
+            pos,
+            glm::quat(glm::vec3(0.f)),
+            glm::vec3(1.f),
+            true,
+            "rope_seg_" + std::to_string(i)
+        );
+
+        // Geometry: a thin capsule-like box for each segment
+        std::vector<glm::vec3> segVerts;
+        LoadOBJMesh("cube.obj", segVerts, indices);
+        auto polytope = buildConvexHull(segVerts);
+
+        auto mesh = std::make_unique<Mesh>();
+        mesh->setModelPath("cube.obj");  // visually just a stretched cube
+        mesh->material.loadTexture("bricks.jpg");
+        seg->addComponent(mesh);
+
+        auto rb = std::make_unique<Rigidbody>(polytope.get(), SEGMENT_MASS,
+                                            "rope_seg_" + std::to_string(i),
+                                            isStatic);
+        seg->addComponent(polytope);
+        seg->addComponent(rb);
+
+        // Register in PhysicsWorldSoA
+        auto rbComp = seg->getComponent<Rigidbody>();
+        seg->rbID = pwSOA.warm.size();
+        RbHandle handle = pwSOA.addBody(
+            rbComp->mass,
+            rbComp->is_static,
+            pos,
+            seg->transform.getRotation(),
+            rbComp->inertia_tensor,
+            0,
+            rbComp->tag
+        );
+        ropeHandles.push_back(handle);
+
+        engine.scene->addEntity(seg);
+    }
+
+    // ── Connect segments with ball-and-socket joints ──────────────────────────────
+    // Anchor point is at the bottom of segment i and the top of segment i+1.
+    // In each segment's local space:
+    //   bottom = (0, -SEGMENT_LENGTH/2, 0)   <- where it connects to the next
+    //   top    = (0, +SEGMENT_LENGTH/2, 0)   <- where it connects to the previous
+    for (int i = 0; i < SEGMENT_COUNT - 1; ++i) {
+
+        BallSocketConstraint joint;
+        joint.rb_a = ropeHandles[i].idx;
+        joint.rb_b = ropeHandles[i + 1].idx;
+
+        // Bottom of segment i, top of segment i+1
+        joint.anchor_a_local = glm::vec3(0.f, -SEGMENT_LENGTH * 0.5f, 0.f);
+        joint.anchor_b_local = glm::vec3(0.f,  SEGMENT_LENGTH * 0.5f, 0.f);
+
+        joint.beta = 0.15f;   // slightly stiffer for a rope
+        joint.slop = 0.001f;
+
+        pwSOA.constraints.emplace_back(joint);
+    }
     
     bool is_playing = false;
 
@@ -219,8 +297,8 @@ int main(void) {
         if(engine.isKeyPressed(GLFW_KEY_M)){
             count++;
             auto cloneCube = std::make_unique<Entity>(glm::vec3(1.0f, 1.0f, 1.0f), glm::quat(glm::vec3(45.0f)), glm::vec3(1.0f), true, "cube_clone_" + std::to_string(count));
-            cloneCube->is_gizmo = true;
-            cloneCube->gizmoColor = glm::vec4(1.0f, 1.0f, 1.0f, 0.0f);
+            //cloneCube->is_gizmo = true;
+            //cloneCube->gizmoColor = glm::vec4(1.0f, 1.0f, 1.0f, 0.0f);
             auto cloneMesh = std::make_unique<Mesh>();
             std::string modelPath;
             switch ((count - 1) % 4) {

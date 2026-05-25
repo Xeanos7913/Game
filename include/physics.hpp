@@ -6,6 +6,7 @@
 #include "Thread.hpp"
 #include <glm/glm.hpp>
 #include <vector>
+#include <variant>
 
 struct InertiaTensorBuilder {
 
@@ -135,13 +136,13 @@ struct Rigidbody : public Component {
     }
 };
 
-// ─── Handle type ──────────────────────────────────────────────────────────────
+//  Handle type 
 // Physics only knows about RbHandle. The game layer maps Entity→RbHandle.
 // This is just an index. No pointer, no virtual dispatch.
 struct RbHandle { uint32_t idx; };
 static constexpr RbHandle INVALID_RB = { UINT32_MAX };
 
-// ─── Hot data: touched every iteration of the solver ─────────────────────────
+//  Hot data: touched every iteration of the solver 
 // These are the fields that resolveCollision and ode() read/write in hot loops.
 // Keeping them in separate arrays means a 50-iteration solver only streams
 // through the fields it actually uses — not padding or cold data.
@@ -172,7 +173,7 @@ struct RbHot {
 // cache lines per body in the hot loop — unavoidable given the field count.
 // But critically, we never load mass/tag/collider geometry just to update velocity.
 
-// ─── Warm data: read during constraint setup, not per-iteration ──────────────
+//  Warm data: read during constraint setup, not per-iteration 
 struct RbWarm {
     glm::quat rotation;           // needed to rotate inertia tensor to world space
     glm::vec3 position;
@@ -183,7 +184,7 @@ struct RbWarm {
     //   R * local_inv_inertia * R^T
 };
 
-// ─── Cold data: set once, almost never read during simulation ─────────────────
+//  Cold data: set once, almost never read during simulation 
 struct RbCold {
     float       mass;
     bool        is_static;
@@ -192,13 +193,109 @@ struct RbCold {
     uint32_t    collider_idx;
 };
 
-// ─── The world: three parallel arrays, same index = same body ─────────────────
+// 
+// Jacobian row: 6 components per body (3 linear + 3 angular).
+// One row = one scalar constraint equation.
+// The full Jacobian of a constraint with N rows is N of these.
+// 
+struct JacobianRow {
+    glm::vec3 lin_a, ang_a;   // J applied to body A
+    glm::vec3 lin_b, ang_b;   // J applied to body B (negated by convention for most constraints)
+};
+
+// Velocity seen by one Jacobian row: J · v
+// This is the core inner product of the constraint solver.
+inline float jacobianVelocity(
+    const JacobianRow& J,
+    const glm::vec3& vA, const glm::vec3& wA,
+    const glm::vec3& vB, const glm::vec3& wB)
+{
+    return glm::dot(J.lin_a, vA) + glm::dot(J.ang_a, wA)
+         + glm::dot(J.lin_b, vB) + glm::dot(J.ang_b, wB);
+}
+
+// Effective inverse mass for one row: K = J M⁻¹ Jᵀ (scalar, since one row)
+inline float effectiveInvMass(
+    const JacobianRow& J,
+    float invMassA, const glm::mat3& invIA,
+    float invMassB, const glm::mat3& invIB)
+{
+    // K = lin_a² * invMassA + ang_a · I_A⁻¹ ang_a
+    //   + lin_b² * invMassB + ang_b · I_B⁻¹ ang_b
+    return invMassA * glm::dot(J.lin_a, J.lin_a)
+         + glm::dot(J.ang_a, invIA * J.ang_a)
+         + invMassB * glm::dot(J.lin_b, J.lin_b)
+         + glm::dot(J.ang_b, invIB * J.ang_b);
+}
+
+// Apply impulse for one row's λ to both bodies.
+// This is M⁻¹ Jᵀ dλ — the velocity update.
+inline void applyImpulseRow(
+    const JacobianRow& J,
+    float dLambda,
+    float invMassA, const glm::mat3& invIA,
+    float invMassB, const glm::mat3& invIB,
+    glm::vec3& vA, glm::vec3& wA,
+    glm::vec3& vB, glm::vec3& wB)
+{
+    vA += J.lin_a * (dLambda * invMassA);
+    wA += invIA   * (J.ang_a *  dLambda);
+    vB += J.lin_b * (dLambda * invMassB);
+    wB += invIB   * (J.ang_b *  dLambda);
+}
+
+// 
+// Scalar constraint: one Jacobian row, one λ.
+// Used as a building block by all multi-row constraint types.
+// 
+struct ConstraintRow {
+    JacobianRow J;
+    float       bias    = 0.f;    // position error correction term
+    float       lambda  = 0.f;   // accumulated impulse (warm start across iterations)
+    float       lo      = -1e18f; // clamping range
+    float       hi      =  1e18f;
+};
+
+// Solve one row in-place. Call this inside 50-iteration loop.
+inline void solveRow(
+    ConstraintRow& row,
+    float invMassA, const glm::mat3& invIA,
+    float invMassB, const glm::mat3& invIB,
+    glm::vec3& vA, glm::vec3& wA,
+    glm::vec3& vB, glm::vec3& wB)
+{
+    float K = effectiveInvMass(row.J, invMassA, invIA, invMassB, invIB);
+    if (K < 1e-10f) return;
+
+    float Jv     = jacobianVelocity(row.J, vA, wA, vB, wB);
+    float dL     = (row.bias - Jv) / K;
+    float lNew   = glm::clamp(row.lambda + dL, row.lo, row.hi);
+    dL           = lNew - row.lambda;
+    row.lambda   = lNew;
+
+    applyImpulseRow(row.J, dL,
+                    invMassA, invIA, invMassB, invIB,
+                    vA, wA, vB, wB);
+}
+
+struct BallSocketConstraint;
+struct HingeConstraint;
+struct DistanceConstraint;
+
+using AnyConstraint = std::variant<
+    BallSocketConstraint,
+    HingeConstraint,
+    DistanceConstraint
+>;
+
+//  The world: three parallel arrays, same index = same body 
 struct PhysicsWorldSoA {
     std::vector<RbHot>  hot;   // solver touches this 50x per frame
     std::vector<RbWarm> warm;  // constraint setup touches this once per frame
     std::vector<RbCold> cold;  // almost never touched during simulation
     ThreadPool threadPool{std::thread::hardware_concurrency()};
     uint32_t count = 0;
+    std::vector<AnyConstraint> constraints;
 
     RbHandle addBody(float mass, bool is_static,
                      const glm::vec3& pos, const glm::quat& rot,
@@ -237,6 +334,293 @@ struct PhysicsWorldSoA {
     }
 };
 
+//  BALL AND SOCKET
+//  3 constraint rows (x, y, z separation must be zero).
+//  Locks all 3 translational DOFs. Leaves all 3 rotational DOFs free.
+struct BallSocketConstraint {
+    uint32_t rb_a, rb_b;
+
+    glm::vec3 anchor_a_local;   // anchor point in A's local space
+    glm::vec3 anchor_b_local;   // anchor point in B's local space
+
+    float beta       = 0.1f;    // Baumgarte position correction strength
+    float slop       = 0.001f;  // positional slop before correction kicks in
+
+    ConstraintRow rows[3];      // x, y, z
+
+    // Call once per frame (before solver iterations) to re-compute Jacobians
+    // from current positions and orientations.
+    void prepare(const PhysicsWorldSoA& world, float dt) {
+        const RbWarm& wa = world.warm[rb_a];
+        const RbWarm& wb = world.warm[rb_b];
+
+        // Rotate local anchors to world space
+        glm::mat3 Ra = glm::mat3_cast(wa.rotation);
+        glm::mat3 Rb = glm::mat3_cast(wb.rotation);
+        glm::vec3 rA = Ra * anchor_a_local;
+        glm::vec3 rB = Rb * anchor_b_local;
+
+        // Positional error: how far apart are the anchor points?
+        glm::vec3 err = (wa.position + rA) - (wb.position + rB);
+
+        for (int i = 0; i < 3; ++i) {
+            glm::vec3 axis(0.f);
+            axis[i] = 1.f;  // world-space x, y, z axes
+
+            // Velocity constraint: axis · (vA + wA×rA - vB - wB×rB) = 0
+            rows[i].J.lin_a =  axis;
+            rows[i].J.ang_a =  glm::cross(rA, axis);
+            rows[i].J.lin_b = -axis;
+            rows[i].J.ang_b = -glm::cross(rB, axis);
+
+            // Baumgarte bias: pushes position error to zero over time
+            float C = err[i];
+            float absC = std::abs(C);
+            rows[i].bias = (absC > slop)
+                ? -(beta / dt) * (C - glm::sign(C) * slop)
+                : 0.f;
+
+            // Bilateral: no clamping
+            rows[i].lo = -1e18f;
+            rows[i].hi =  1e18f;
+        }
+    }
+
+    // One iteration of the solver. Call this inside 50-iteration loop.
+    void solve(PhysicsWorldSoA& world) {
+        RbHot& ha = world.hot[rb_a];
+        RbHot& hb = world.hot[rb_b];
+        glm::mat3 invIA = world.worldInvInertia(rb_a);
+        glm::mat3 invIB = world.worldInvInertia(rb_b);
+
+        for (int i = 0; i < 3; ++i) {
+            solveRow(rows[i],
+                     ha.inv_mass, invIA,
+                     hb.inv_mass, invIB,
+                     ha.velocity, ha.angular_velocity,
+                     hb.velocity, hb.angular_velocity);
+        }
+    }
+};
+
+//  HINGE
+//  5 constraint rows: 3 from ball-socket (translation) + 2 angular rows
+//  that lock rotation to a single axis.
+//  Optionally: 1 more row for angular limits.
+struct HingeConstraint {
+    uint32_t rb_a, rb_b;
+
+    glm::vec3 anchor_a_local;
+    glm::vec3 anchor_b_local;
+
+    glm::vec3 axis_a_local;    // hinge axis in A's local space
+    glm::vec3 axis_b_local;    // hinge axis in B's local space (should match at t=0)
+
+    float beta       = 0.1f;
+    float slop       = 0.001f;
+
+    // Limits (radians). Set lo > hi to disable limits.
+    float limit_lo   =  1.f;
+    float limit_hi   = -1.f;
+
+    ConstraintRow rows[5];      // [0..2] = ball-socket, [3..4] = angular, [5] = limit (optional)
+    ConstraintRow limit_row;
+
+    void prepare(const PhysicsWorldSoA& world, float dt) {
+        const RbWarm& wa = world.warm[rb_a];
+        const RbWarm& wb = world.warm[rb_b];
+
+        glm::mat3 Ra = glm::mat3_cast(wa.rotation);
+        glm::mat3 Rb = glm::mat3_cast(wb.rotation);
+        glm::vec3 rA = Ra * anchor_a_local;
+        glm::vec3 rB = Rb * anchor_b_local;
+
+        //  Translational rows (identical to ball-socket) 
+        glm::vec3 err = (wa.position + rA) - (wb.position + rB);
+        for (int i = 0; i < 3; ++i) {
+            glm::vec3 axis(0.f); axis[i] = 1.f;
+            rows[i].J.lin_a =  axis;
+            rows[i].J.ang_a =  glm::cross(rA, axis);
+            rows[i].J.lin_b = -axis;
+            rows[i].J.ang_b = -glm::cross(rB, axis);
+            float C = err[i];
+            rows[i].bias = (std::abs(C) > slop)
+                ? -(beta / dt) * (C - glm::sign(C) * slop) : 0.f;
+            rows[i].lo = -1e18f;
+            rows[i].hi =  1e18f;
+        }
+
+        //  Angular rows: lock 2 DOFs, leave hinge axis free 
+        glm::vec3 hinge_a = Ra * axis_a_local;      // A's hinge axis, world space
+        glm::vec3 hinge_b = Rb * axis_b_local;      // B's hinge axis, world space
+
+        // Build two vectors perpendicular to hinge_a.
+        // These are the axes we're constraining B's hinge to be parallel to.
+        glm::vec3 perp1, perp2;
+        {
+            glm::vec3 helper = (std::abs(hinge_a.x) > 0.9f)
+                ? glm::vec3(0, 1, 0) : glm::vec3(1, 0, 0);
+            perp1 = glm::normalize(glm::cross(hinge_a, helper));
+            perp2 = glm::cross(hinge_a, perp1);
+        }
+
+        auto makeAngularRow = [&](const glm::vec3& perp, ConstraintRow& row) {
+            glm::vec3 angJ = glm::cross(perp, hinge_b);
+            row.J.lin_a = glm::vec3(0.f);
+            row.J.ang_a =  angJ;
+            row.J.lin_b = glm::vec3(0.f);
+            row.J.ang_b = -angJ;
+
+            // Position correction: dot(perp, hinge_b) should be 0
+            float C = glm::dot(perp, hinge_b);
+            row.bias = (std::abs(C) > 0.001f) ? -(beta / dt) * C : 0.f;
+            row.lo = -1e18f;
+            row.hi =  1e18f;
+        };
+
+        makeAngularRow(perp1, rows[3]);
+        makeAngularRow(perp2, rows[4]);
+
+        //  Optional angular limits 
+        if (limit_lo <= limit_hi) {
+            // Measure current hinge angle
+            // Project hinge_b onto plane perpendicular to hinge_a,
+            // then measure angle against a reference vector.
+            glm::vec3 ref_a_world = Ra * axis_a_local; // reuse hinge_a
+            // Use perp1 as the 0-angle reference
+            float angle = std::atan2(
+                glm::dot(glm::cross(perp1, hinge_b), hinge_a),
+                glm::dot(perp1, hinge_b));
+
+            // Lower limit: angle >= limit_lo → C = angle - limit_lo >= 0
+            // Upper limit: angle <= limit_hi → C = limit_hi - angle >= 0
+            // We encode both as unilateral rows.
+            float C_lo = angle - limit_lo;  // must be >= 0
+            float C_hi = limit_hi - angle;  // must be >= 0
+
+            // Use a single limit_row, picking the violated side:
+            if (C_lo < 0.f) {
+                // Lower limit violated — push angle up
+                limit_row.J.lin_a = glm::vec3(0.f);
+                limit_row.J.ang_a =  hinge_a;
+                limit_row.J.lin_b = glm::vec3(0.f);
+                limit_row.J.ang_b = -hinge_a;
+                limit_row.bias    = -(beta / dt) * C_lo;
+                limit_row.lo      = 0.f;
+                limit_row.hi      = 1e18f;
+            } else if (C_hi < 0.f) {
+                // Upper limit violated — push angle down
+                limit_row.J.lin_a = glm::vec3(0.f);
+                limit_row.J.ang_a = -hinge_a;
+                limit_row.J.lin_b = glm::vec3(0.f);
+                limit_row.J.ang_b =  hinge_a;
+                limit_row.bias    = -(beta / dt) * C_hi;
+                limit_row.lo      = 0.f;
+                limit_row.hi      = 1e18f;
+            } else {
+                // No violation: zero out so it does nothing
+                limit_row.bias   = 0.f;
+                limit_row.lambda = 0.f;
+                limit_row.lo     = 0.f;
+                limit_row.hi     = 0.f;
+            }
+        }
+    }
+
+    void solve(PhysicsWorldSoA& world) {
+        RbHot& ha = world.hot[rb_a];
+        RbHot& hb = world.hot[rb_b];
+        glm::mat3 invIA = world.worldInvInertia(rb_a);
+        glm::mat3 invIB = world.worldInvInertia(rb_b);
+
+        for (int i = 0; i < 5; ++i) {
+            solveRow(rows[i],
+                     ha.inv_mass, invIA,
+                     hb.inv_mass, invIB,
+                     ha.velocity, ha.angular_velocity,
+                     hb.velocity, hb.angular_velocity);
+        }
+
+        if (limit_lo <= limit_hi) {
+            solveRow(limit_row,
+                     ha.inv_mass, invIA,
+                     hb.inv_mass, invIB,
+                     ha.velocity, ha.angular_velocity,
+                     hb.velocity, hb.angular_velocity);
+        }
+    }
+};
+
+// 
+//  DISTANCE
+//  1 constraint row. Maintains a fixed distance between two anchor points.
+//  Bilateral (pulls and pushes). Set lo=0 to make it a "rod that only pulls"
+//  (i.e., a rope/cable that only prevents extension).
+// 
+struct DistanceConstraint {
+    uint32_t rb_a, rb_b;
+
+    glm::vec3 anchor_a_local;
+    glm::vec3 anchor_b_local;
+    float     target_distance = 1.f;
+
+    float beta  = 0.1f;
+    float slop  = 0.001f;
+
+    ConstraintRow row;
+
+    // Set true to make this a cable (only pulls, never pushes)
+    bool cable_only = false;
+
+    void prepare(const PhysicsWorldSoA& world, float dt) {
+        const RbWarm& wa = world.warm[rb_a];
+        const RbWarm& wb = world.warm[rb_b];
+
+        glm::mat3 Ra = glm::mat3_cast(wa.rotation);
+        glm::mat3 Rb = glm::mat3_cast(wb.rotation);
+        glm::vec3 rA = Ra * anchor_a_local;
+        glm::vec3 rB = Rb * anchor_b_local;
+
+        glm::vec3 pA = wa.position + rA;
+        glm::vec3 pB = wb.position + rB;
+
+        glm::vec3 delta = pA - pB;
+        float dist = glm::length(delta);
+        if (dist < 1e-6f) return;  // degenerate
+
+        // Normalised direction from B to A
+        glm::vec3 n = delta / dist;
+
+        // Velocity constraint: n · (vA + wA×rA - vB - wB×rB) = ḋist = 0
+        row.J.lin_a =  n;
+        row.J.ang_a =  glm::cross(rA, n);
+        row.J.lin_b = -n;
+        row.J.ang_b = -glm::cross(rB, n);
+
+        float C = dist - target_distance;  // positive = too far, negative = too close
+        row.bias = (std::abs(C) > slop) ? -(beta / dt) * C : 0.f;
+
+        // Bilateral: pushes and pulls. Make cable_only=true for a rope.
+        row.lo = cable_only ? 0.f  : -1e18f;
+        row.hi = cable_only ? 1e18f :  1e18f;
+    }
+
+    void solve(PhysicsWorldSoA& world) {
+        RbHot& ha = world.hot[rb_a];
+        RbHot& hb = world.hot[rb_b];
+        glm::mat3 invIA = world.worldInvInertia(rb_a);
+        glm::mat3 invIB = world.worldInvInertia(rb_b);
+
+        solveRow(row,
+                 ha.inv_mass, invIA,
+                 hb.inv_mass, invIB,
+                 ha.velocity, ha.angular_velocity,
+                 hb.velocity, hb.angular_velocity);
+    }
+};
+
+
+
 // One contact point's accumulated impulses (warm-started across frames).
 struct ContactLambdas {
     float n  = 0.f;   // normal
@@ -267,7 +651,7 @@ static constexpr float RESTITUTION_THRESH_OPT = 1.0f;
 static constexpr float FRICTION_MU_OPT        = 0.9f;
 static constexpr float PSEUDO_BETA_OPT        = 0.2f;
 
-// ─── Gravity pass ─────────────────────────────────────────────────────────────
+//  Gravity pass 
 // Before: for each obj → chase Entity* → chase Rigidbody* → applyForce()
 // After:  one tight loop over hot[], no pointers
 inline void applyGravity(PhysicsWorldSoA& world, const glm::vec3& g)
@@ -281,7 +665,7 @@ inline void applyGravity(PhysicsWorldSoA& world, const glm::vec3& g)
     }
 }
 
-// ─── Integration (ODE) pass ────────────────────────────────────────────────────
+//  Integration (ODE) pass 
 // Reads hot[] and warm[], writes both.
 inline void integrateAll(PhysicsWorldSoA& world, float dt)
 {
@@ -550,7 +934,7 @@ static void buildTangentBasisOPT(const glm::vec3& n,
     t2 = glm::cross(n, t1);
 }
 
-// ─── Constraint solver ────────────────────────────────────────────────────────
+//  Constraint solver 
 // This is called 50 times per frame. It must touch nothing but arrays.
 // No getComponent, no owner->transform, no virtual calls.
 inline void solveVelocityConstraints(
@@ -593,7 +977,7 @@ inline void solveVelocityConstraints(
                       + effInvMass(hb.inv_mass, invIB, rB, n);
             if (k_n < 1e-7f) continue;
 
-            // ── Pass 1: velocity ────────────────────────────────────────────
+            //  Pass 1: velocity 
             {
                 glm::vec3 vA = ha.velocity + glm::cross(ha.angular_velocity, rA);
                 glm::vec3 vB = hb.velocity + glm::cross(hb.angular_velocity, rB);
@@ -638,7 +1022,7 @@ inline void solveVelocityConstraints(
                 }
             }
 
-            // ── Pass 2: position (pseudo-impulse) ───────────────────────────
+            //  Pass 2: position (pseudo-impulse) 
             {
                 float C = pair.depth - PENETRATION_SLOP_OPT;
                 if (C > 0.f) {
@@ -662,17 +1046,34 @@ inline void solveVelocityConstraints(
         }
     }
 }
-void update(PhysicsWorldSoA& world, std::vector<std::unique_ptr<Entity>>& entities, float dt) {
-    for (auto& e : entities) {
-        if(e->getComponent<Polytope>() != nullptr) {
-            updatePolytope(*e->getComponent<Polytope>());
-        }
-    }
-    applyGravity(world, glm::vec3(0.0f, 5.0f, 0.0f));
+
+void update(PhysicsWorldSoA& world,
+            std::vector<std::unique_ptr<Entity>>& entities,
+            float dt)
+{
+    for (auto& e : entities)
+        if (auto* p = e->getComponent<Polytope>())
+            updatePolytope(*p);
+
+    applyGravity(world, GRAVITY);
+
+    //  Prepare all constraints (Jacobians + biases from current state) 
+    for (auto& c : world.constraints)
+        std::visit([&](auto& con){ con.prepare(world, dt); }, c);
+
+    //  Build collision pairs (broadphase + narrowphase) 
     auto pairs = buildCollisionPairs(world, entities);
-    for (int i = 0; i < 50; i++){
+
+    //  Unified solver loop 
+    for (int i = 0; i < 50; ++i) {
+        // Collision constraints
         solveVelocityConstraints(world, pairs, dt);
+
+        // Structural constraints (ball-socket, hinge, distance, ...)
+        for (auto& c : world.constraints)
+            std::visit([&](auto& con){ con.solve(world); }, c);
     }
+
     integrateAll(world, dt);
     updateEntities(world, entities);
 }

@@ -7,10 +7,8 @@
 #extension GL_EXT_scalar_block_layout : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
 
-// ── Inputs (must match vertex shader output locations) ──────────────────────
 layout(location = 0) in vec4 color;
 
-// ── Output ──────────────────────────────────────────────────────────────────
 layout(location = 0) out vec4 outColor;
 
 void main() {
