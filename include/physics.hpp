@@ -7,6 +7,7 @@
 #include <glm/glm.hpp>
 #include <vector>
 #include <variant>
+#include <unordered_map>
 
 struct InertiaTensorBuilder {
 
@@ -288,6 +289,54 @@ using AnyConstraint = std::variant<
     DistanceConstraint
 >;
 
+// One contact point's accumulated impulses (warm-started across frames).
+struct ContactLambdas {
+    float n  = 0.f;   // normal
+    float t1 = 0.f;   // friction tangent 1
+    float t2 = 0.f;   // friction tangent 2
+    float pn = 0.f;   // pseudo-normal (position correction)
+    glm::vec3 cachedNormal = {};
+};
+
+// Everything the solver needs for one pair.
+// No pointers — just indices into PhysicsWorldSoA and geometry store.
+struct CollisionPairData {
+    uint32_t rb_a;           // index into PhysicsWorldSoA
+    uint32_t rb_b;
+
+    // Collision result (filled by broad+narrow phase)
+    glm::vec3 normal         = {};
+    float     depth          = 0.f;
+    bool      colliding      = false;
+
+    // Manifold and warm-start lambdas, parallel arrays
+    std::vector<glm::vec3>      manifold;
+    std::vector<ContactLambdas> lambdas;
+};
+
+struct PairCacheKey {
+    uint32_t rb_lo, rb_hi;          // ordered so (A,B) == (B,A)
+    int32_t  lx, ly, lz;            // contact point quantised in body-A local space
+
+    bool operator==(const PairCacheKey& o) const noexcept {
+        return rb_lo==o.rb_lo && rb_hi==o.rb_hi
+            && lx==o.lx && ly==o.ly && lz==o.lz;
+    }
+};
+
+struct PairCacheKeyHash {
+    size_t operator()(const PairCacheKey& k) const noexcept {
+        // FNV-1a over the five ints
+        size_t h = 2166136261u;
+        auto mix = [&](uint32_t v){ h ^= v; h *= 16777619u; };
+        mix(k.rb_lo); mix(k.rb_hi);
+        mix((uint32_t)k.lx); mix((uint32_t)k.ly); mix((uint32_t)k.lz);
+        return h;
+    }
+};
+
+using LambdaCache = std::unordered_map<PairCacheKey, ContactLambdas, PairCacheKeyHash>;
+
 //  The world: three parallel arrays, same index = same body 
 struct PhysicsWorldSoA {
     std::vector<RbHot>  hot;   // solver touches this 50x per frame
@@ -296,6 +345,7 @@ struct PhysicsWorldSoA {
     ThreadPool threadPool{std::thread::hardware_concurrency()};
     uint32_t count = 0;
     std::vector<AnyConstraint> constraints;
+    LambdaCache lambdaCache;
 
     RbHandle addBody(float mass, bool is_static,
                      const glm::vec3& pos, const glm::quat& rot,
@@ -619,37 +669,11 @@ struct DistanceConstraint {
     }
 };
 
-
-
-// One contact point's accumulated impulses (warm-started across frames).
-struct ContactLambdas {
-    float n  = 0.f;   // normal
-    float t1 = 0.f;   // friction tangent 1
-    float t2 = 0.f;   // friction tangent 2
-    float pn = 0.f;   // pseudo-normal (position correction)
-};
-
-// Everything the solver needs for one pair.
-// No pointers — just indices into PhysicsWorldSoA and geometry store.
-struct CollisionPairData {
-    uint32_t rb_a;           // index into PhysicsWorldSoA
-    uint32_t rb_b;
-
-    // Collision result (filled by broad+narrow phase)
-    glm::vec3 normal         = {};
-    float     depth          = 0.f;
-    bool      colliding      = false;
-
-    // Manifold and warm-start lambdas, parallel arrays
-    std::vector<glm::vec3>      manifold;
-    std::vector<ContactLambdas> lambdas;
-};
-
-static constexpr float PENETRATION_SLOP_OPT   = 0.0f;
+static constexpr float PENETRATION_SLOP_OPT   = 0.001f;
 static constexpr float RESTITUTION_OPT        = 0.0f;
 static constexpr float RESTITUTION_THRESH_OPT = 1.0f;
 static constexpr float FRICTION_MU_OPT        = 0.9f;
-static constexpr float PSEUDO_BETA_OPT        = 0.2f;
+static constexpr float PSEUDO_BETA_OPT        = 1.0f;
 
 //  Gravity pass 
 // Before: for each obj → chase Entity* → chase Rigidbody* → applyForce()
@@ -714,6 +738,31 @@ inline void updateEntities(PhysicsWorldSoA& world, std::vector<std::unique_ptr<E
         e->transform.setPosition(body.position);
         e->transform.setRotation(body.rotation);
     }
+}
+
+
+PairCacheKey makeCacheKey(uint32_t rb_a, uint32_t rb_b,
+                           const glm::vec3& worldPt,
+                           const PhysicsWorldSoA& world)
+{
+    // Always order the pair so key is symmetric
+    uint32_t lo = std::min(rb_a, rb_b);
+    uint32_t hi = std::max(rb_a, rb_b);
+
+    // Transform contact point into lo-body local space
+    // world.warm[lo].position is the body's world-space origin
+    // world.worldRotation(lo) returns the body's orientation as mat3
+    glm::mat3 Rt = glm::transpose(glm::mat3(world.warm[lo].rotation));   // inverse of orthonormal rotation
+    glm::vec3 local = Rt * (worldPt - world.warm[lo].position);
+
+    // Quantise: 2 cm grid  →  stable across small jitter
+    constexpr float INV_CELL = 1.f / 0.02f;
+    return PairCacheKey{
+        lo, hi,
+        (int32_t)std::floor(local.x * INV_CELL),
+        (int32_t)std::floor(local.y * INV_CELL),
+        (int32_t)std::floor(local.z * INV_CELL)
+    };
 }
 
 struct CellKey {
@@ -919,6 +968,30 @@ std::vector<CollisionPairData> buildCollisionPairs(PhysicsWorldSoA& world, std::
 
     for (auto& f : futures)
         f.get();  // barrier — all GJK tests done before we return
+
+    // update warm start lambda cache
+    for (size_t i = 0; i < activePairs.size(); ++i) {
+        CollisionPairData& cp = activePairs[i];
+        if (!cp.colliding) continue;
+
+        cp.lambdas.resize(cp.manifold.size());   // already done above, but be safe
+
+        for (size_t ci = 0; ci < cp.manifold.size(); ++ci) {
+            PairCacheKey key = makeCacheKey(cp.rb_a, cp.rb_b,
+                                            cp.manifold[ci], world);
+            auto it = world.lambdaCache.find(key);
+            // warm start if cache is found
+            if (it != world.lambdaCache.end()) {
+                cp.lambdas[ci] = it->second;
+                if (glm::dot(it->second.cachedNormal, cp.normal) < 0.f) {
+                    cp.lambdas[ci].n  = -cp.lambdas[ci].n;
+                    cp.lambdas[ci].t1 = -cp.lambdas[ci].t1;
+                    cp.lambdas[ci].t2 = -cp.lambdas[ci].t2;
+                }
+            }
+            // else: new contact, lambdas stay zero — cold start is correct here
+        }
+    }
     
     return activePairs;
 }
@@ -936,7 +1009,6 @@ static void buildTangentBasisOPT(const glm::vec3& n,
 
 //  Constraint solver 
 // This is called 50 times per frame. It must touch nothing but arrays.
-// No getComponent, no owner->transform, no virtual calls.
 inline void solveVelocityConstraints(
     PhysicsWorldSoA&                     world,
     std::vector<CollisionPairData>&      pairs,
@@ -960,8 +1032,10 @@ inline void solveVelocityConstraints(
         buildTangentBasisOPT(n, t1, t2);
 
         for (size_t ci = 0; ci < pair.manifold.size(); ++ci) {
+            
             const glm::vec3& cp = pair.manifold[ci];
             ContactLambdas&  lm = pair.lambdas[ci];
+            lm.cachedNormal = pair.normal;
 
             glm::vec3 rA = cp - world.warm[ia].position;
             glm::vec3 rB = cp - world.warm[ib].position;
@@ -1065,13 +1139,24 @@ void update(PhysicsWorldSoA& world,
     auto pairs = buildCollisionPairs(world, entities);
 
     //  Unified solver loop 
-    for (int i = 0; i < 50; ++i) {
+    for (int i = 0; i < 25; ++i) {
         // Collision constraints
         solveVelocityConstraints(world, pairs, dt);
 
         // Structural constraints (ball-socket, hinge, distance, ...)
         for (auto& c : world.constraints)
             std::visit([&](auto& con){ con.solve(world); }, c);
+    }
+
+    // revise warm start
+    world.lambdaCache.clear();
+    for (auto& cp : pairs) {
+        if (!cp.colliding) continue;
+        for (size_t ci = 0; ci < cp.manifold.size(); ++ci) {
+            PairCacheKey key = makeCacheKey(cp.rb_a, cp.rb_b,
+                                            cp.manifold[ci], world);
+            world.lambdaCache[key] = cp.lambdas[ci];
+        }
     }
 
     integrateAll(world, dt);
