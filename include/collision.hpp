@@ -122,6 +122,77 @@ struct Polytope : Component {
     }
 };
 
+struct PhysicsRay {
+    glm::vec3 origin;
+    glm::vec3 direction;
+    float length;
+};
+
+struct PhysicsRayHit {
+    glm::vec3 point;
+    glm::vec3 normal;
+    float t;
+};
+
+bool RayIntersectPolytope(
+    const PhysicsRay& ray,
+    const Polytope& poly,
+    PhysicsRayHit& hit)
+{
+    // Working interval on the ray parameter t.
+    // Start open: [0, length]. We'll tighten it plane by plane.
+    float t_enter = 0.0f;
+    float t_exit  = ray.length;
+
+    // Index of the entering plane - its normal becomes our hit normal.
+    int   enter_face = -1;
+
+    const int num_faces = static_cast<int>(poly.planes.size());
+
+    for (int i = 0; i < num_faces; ++i)
+    {
+        PolyPlane wp = poly.getPlaneByIndex(i);
+        float nd = glm::dot(wp.normal, ray.direction);
+        float dist = glm::dot(wp.normal, ray.origin - wp.point);
+
+        if (glm::abs(nd) < 1e-6f)
+        {
+            if (dist > 0.0f)
+                return false;
+            continue;
+        }
+        float t = -dist / nd;
+
+        if (nd < 0.0f)
+        {
+            if (t > t_enter)
+            {
+                t_enter    = t;
+                enter_face = i;
+            }
+        }
+        else
+        {
+            if (t < t_exit)
+                t_exit = t;
+        }
+        if (t_enter > t_exit)
+            return false;
+    }
+    if (t_enter > t_exit || t_enter > ray.length || t_exit < 0.0f)
+        return false;
+
+    if (enter_face < 0)
+    {
+        return false;
+    }
+
+    hit.t      = t_enter;
+    hit.point  = ray.origin + ray.direction * t_enter;
+    hit.normal = poly.getPlaneByIndex(enter_face).normal; // already world space
+    return true;
+}
+
 // Gift-wrapping (Jarvis March) algorithm to find the convex hull in 2D
 std::vector<int> giftWrapConvexHull(const std::vector<glm::vec2>& points) {
     int n = points.size();

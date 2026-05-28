@@ -188,7 +188,7 @@ int main(void) {
 
     // ── Rope parameters ──────────────────────────────────────────────────────────
     const int   SEGMENT_COUNT   = 5;
-    const float SEGMENT_LENGTH  = 1.0f;
+    const float SEGMENT_LENGTH  = 2.0f;
     const float SEGMENT_MASS    = 1.0f;
     const glm::vec3 ROPE_START  = glm::vec3(0.f, 14.f, 0.f);
 
@@ -246,21 +246,21 @@ int main(void) {
     // In each segment's local space:
     //   bottom = (0, -SEGMENT_LENGTH/2, 0)   <- where it connects to the next
     //   top    = (0, +SEGMENT_LENGTH/2, 0)   <- where it connects to the previous
-    for (int i = 0; i < SEGMENT_COUNT - 1; ++i) {
-
-        BallSocketConstraint joint;
-        joint.rb_a = ropeHandles[i].idx;
-        joint.rb_b = ropeHandles[i + 1].idx;
-
-        // Bottom of segment i, top of segment i+1
-        joint.anchor_a_local = glm::vec3(0.f, -SEGMENT_LENGTH * 0.5f, 0.f);
-        joint.anchor_b_local = glm::vec3(0.f,  SEGMENT_LENGTH * 0.5f, 0.f);
-
-        joint.beta = 0.15f;   // slightly stiffer for a rope
-        joint.slop = 0.001f;
-
-        pwSOA.constraints.emplace_back(joint);
-    }
+    //for (int i = 0; i < SEGMENT_COUNT - 1; ++i) {
+//
+    //    BallSocketConstraint joint;
+    //    joint.rb_a = ropeHandles[i].idx;
+    //    joint.rb_b = ropeHandles[i + 1].idx;
+//
+    //    // Bottom of segment i, top of segment i+1
+    //    joint.anchor_a_local = glm::vec3(0.f, -SEGMENT_LENGTH * 0.5f, 0.f);
+    //    joint.anchor_b_local = glm::vec3(0.f,  SEGMENT_LENGTH * 0.5f, 0.f);
+//
+    //    joint.beta = 0.15f;   // slightly stiffer for a rope
+    //    joint.slop = 0.001f;
+//
+    //    pwSOA.constraints.emplace_back(joint);
+    //}
     
     bool is_playing = false;
 

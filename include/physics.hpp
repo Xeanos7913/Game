@@ -108,35 +108,6 @@ struct InertiaTensorBuilder {
 };
 
 const glm::vec3 GRAVITY = glm::vec3(0.0f, 4.0f, 0.0f);
-
-struct Rigidbody : public Component {
-
-    float       mass;
-    glm::mat3   inertia_tensor;
-    std::string tag;
-    bool        is_static           = false;
-
-    Rigidbody(Polytope* collider = nullptr,
-              float mass = 1.0f,
-              const std::string& tag = "rigidbody",
-              bool is_static = false)
-        : Component(ComponentType::RIGIDBODY)
-        , mass(mass)
-        , tag(tag)
-    {
-        inertia_tensor = InertiaTensorBuilder::compute(
-            dynamic_cast<Polytope*>(collider), mass);
-    }
-
-    void serialize(std::string& stream) override {
-
-    }
-
-    void deserialize(std::string& stream) override {
-
-    }
-};
-
 //  Handle type 
 // Physics only knows about RbHandle. The game layer maps Entity→RbHandle.
 // This is just an index. No pointer, no virtual dispatch.
@@ -669,11 +640,39 @@ struct DistanceConstraint {
     }
 };
 
+struct Rigidbody : public Component {
+
+    float       mass;
+    glm::mat3   inertia_tensor;
+    std::string tag;
+    bool        is_static           = false;
+    std::vector<AnyConstraint*> constraints; // constraints with this body
+    Rigidbody(Polytope* collider = nullptr,
+              float mass = 1.0f,
+              const std::string& tag = "rigidbody",
+              bool is_static = false)
+        : Component(ComponentType::RIGIDBODY)
+        , mass(mass)
+        , tag(tag)
+    {
+        inertia_tensor = InertiaTensorBuilder::compute(
+            dynamic_cast<Polytope*>(collider), mass);
+    }
+
+    void serialize(std::string& stream) override {
+
+    }
+
+    void deserialize(std::string& stream) override {
+
+    }
+};
+
 static constexpr float PENETRATION_SLOP_OPT   = 0.001f;
 static constexpr float RESTITUTION_OPT        = 0.0f;
 static constexpr float RESTITUTION_THRESH_OPT = 1.0f;
-static constexpr float FRICTION_MU_OPT        = 0.9f;
-static constexpr float PSEUDO_BETA_OPT        = 1.0f;
+static constexpr float FRICTION_MU_OPT        = 0.5f;
+static constexpr float PSEUDO_BETA_OPT        = 0.8f;
 
 //  Gravity pass 
 // Before: for each obj → chase Entity* → chase Rigidbody* → applyForce()
@@ -695,35 +694,43 @@ inline void integrateAll(PhysicsWorldSoA& world, float dt)
 {
     if (dt <= 0.f || dt > 0.1f) return;
 
+    constexpr float EPS_POS_SQ    = 1e-6f;   // (0.001 m)^2
+    constexpr float EPS_ANGLE_SQ  = 1e-6f;   // (0.001 rad)^2
+
     for (uint32_t i = 0; i < world.count; ++i) {
         RbHot&  h = world.hot[i];
         RbWarm& w = world.warm[i];
-
         if (h.inv_mass == 0.f) continue;
 
-        // We need worldInvInertia — this reads warm[i] only.
         glm::mat3 invI = world.worldInvInertia(i);
 
-        // Integrate velocities
+        // Integrate velocities (always — dynamics must advance)
         h.velocity         += h.force  * h.inv_mass * dt;
         h.angular_velocity += invI * h.torque       * dt;
 
-        // Integrate position
-        w.position += h.velocity * dt;
+        // Compute net displacements (real + pseudo combined)
+        glm::vec3 linDisp = (h.velocity + h.pseudo_velocity)         * dt;
+        glm::vec3 angDisp = (h.angular_velocity + h.pseudo_angular_velocity) * dt;
 
-        // Integrate rotation
-        auto integrateRot = [&](const glm::vec3& omega) {
-            glm::quat omegaQ(0.f, omega.x, omega.y, omega.z);
-            w.rotation = glm::normalize(
-                w.rotation + 0.5f * omegaQ * w.rotation * dt);
-        };
-        integrateRot(h.angular_velocity);
+        bool movingLin = glm::dot(linDisp, linDisp) > EPS_POS_SQ;
+        bool movingAng = glm::dot(angDisp, angDisp) > EPS_ANGLE_SQ;
 
-        // Apply pseudo-velocities (split impulse position correction)
-        w.position += h.pseudo_velocity * dt;
-        integrateRot(h.pseudo_angular_velocity);
+        if (movingLin) {
+            w.position += h.velocity         * dt;
+            w.position += h.pseudo_velocity  * dt;
+        }
 
-        // Zero accumulators
+        if (movingAng) {
+            auto integrateRot = [&](const glm::vec3& omega) {
+                glm::quat omegaQ(0.f, omega.x, omega.y, omega.z);
+                w.rotation = glm::normalize(
+                    w.rotation + 0.5f * omegaQ * w.rotation * dt);
+            };
+            integrateRot(h.angular_velocity);
+            integrateRot(h.pseudo_angular_velocity);
+        }
+
+        // Always zero per-frame accumulators regardless of motion culling
         h.force                   = glm::vec3(0.f);
         h.torque                  = glm::vec3(0.f);
         h.pseudo_velocity         = glm::vec3(0.f);
@@ -1014,6 +1021,8 @@ inline void solveVelocityConstraints(
     std::vector<CollisionPairData>&      pairs,
     float                                dt)
 {
+    constexpr float EPS_POS_SQ = 1e-6f;   // shared with integrateAll
+
     for (auto& pair : pairs) {
         if (!pair.colliding) continue;
 
@@ -1022,17 +1031,15 @@ inline void solveVelocityConstraints(
 
         RbHot&  ha = world.hot[ia];
         RbHot&  hb = world.hot[ib];
-        // We only need warm for worldInvInertia, computed once per pair per iteration:
         glm::mat3 invIA = world.worldInvInertia(ia);
         glm::mat3 invIB = world.worldInvInertia(ib);
 
         const glm::vec3& n = pair.normal;
         glm::vec3 t1, t2;
-        // (buildTangentBasis unchanged)
         buildTangentBasisOPT(n, t1, t2);
 
         for (size_t ci = 0; ci < pair.manifold.size(); ++ci) {
-            
+
             const glm::vec3& cp = pair.manifold[ci];
             ContactLambdas&  lm = pair.lambdas[ci];
             lm.cachedNormal = pair.normal;
@@ -1040,7 +1047,6 @@ inline void solveVelocityConstraints(
             glm::vec3 rA = cp - world.warm[ia].position;
             glm::vec3 rB = cp - world.warm[ib].position;
 
-            // Effective mass computation — same math, no pointer chasing
             auto effInvMass = [&](float invM, const glm::mat3& invI,
                                   const glm::vec3& r, const glm::vec3& axis) {
                 glm::vec3 rxa = glm::cross(r, axis);
@@ -1053,46 +1059,48 @@ inline void solveVelocityConstraints(
 
             //  Pass 1: velocity 
             {
-                glm::vec3 vA = ha.velocity + glm::cross(ha.angular_velocity, rA);
-                glm::vec3 vB = hb.velocity + glm::cross(hb.angular_velocity, rB);
-                float vRel_n = glm::dot(vA - vB, n);
+                glm::vec3 vA    = ha.velocity + glm::cross(ha.angular_velocity, rA);
+                glm::vec3 vB    = hb.velocity + glm::cross(hb.angular_velocity, rB);
+                glm::vec3 vRel  = vA - vB;
 
-                if (vRel_n < 0.f) {
-                    float e        = (std::abs(vRel_n) > RESTITUTION_THRESH_OPT)
+                if (glm::dot(vRel, vRel) >= EPS_POS_SQ) {
+                    float vRel_n = glm::dot(vRel, n);
+
+                    if (vRel_n < 0.f) {
+                        float e    = (std::abs(vRel_n) > RESTITUTION_THRESH_OPT)
                                      ? RESTITUTION_OPT : 0.f;
-                    float rhs      = -(1.f + e) * vRel_n;
-                    float lNew     = std::max(lm.n + rhs / k_n, 0.f);
-                    float dL       = lNew - lm.n;
-                    lm.n           = lNew;
+                        float rhs  = -(1.f + e) * vRel_n;
+                        float lNew = std::max(lm.n + rhs / k_n, 0.f);
+                        float dL   = lNew - lm.n;
+                        lm.n       = lNew;
 
-                    glm::vec3 J    = dL * n;
-                    // Direct array writes — no applyImpulse() virtual call
-                    ha.velocity         += J  * ha.inv_mass;
-                    ha.angular_velocity += invIA * glm::cross(rA,  J);
-                    hb.velocity         -= J  * hb.inv_mass;
-                    hb.angular_velocity -= invIB * glm::cross(rB,  J);
+                        glm::vec3 J = dL * n;
+                        ha.velocity         += J  * ha.inv_mass;
+                        ha.angular_velocity += invIA * glm::cross(rA,  J);
+                        hb.velocity         -= J  * hb.inv_mass;
+                        hb.angular_velocity -= invIB * glm::cross(rB,  J);
 
-                    // Friction
-                    auto solveFriction = [&](const glm::vec3& t, float& lt) {
-                        glm::vec3 vA2 = ha.velocity + glm::cross(ha.angular_velocity, rA);
-                        glm::vec3 vB2 = hb.velocity + glm::cross(hb.angular_velocity, rB);
-                        float vt  = glm::dot(vA2 - vB2, t);
-                        float k_t = effInvMass(ha.inv_mass, invIA, rA, t)
-                                  + effInvMass(hb.inv_mass, invIB, rB, t);
-                        if (k_t < 1e-7f) return;
-                        float maxF = FRICTION_MU_OPT * lm.n;
-                        float lNew = glm::clamp(lt - vt / k_t, -maxF, maxF);
-                        float dL   = lNew - lt;
-                        lt         = lNew;
-                        glm::vec3 Jt = dL * t;
-                        ha.velocity         += Jt  * ha.inv_mass;
-                        ha.angular_velocity += invIA * glm::cross(rA,  Jt);
-                        hb.velocity         -= Jt  * hb.inv_mass;
-                        hb.angular_velocity -= invIB * glm::cross(rB,  Jt);
-                    };
+                        auto solveFriction = [&](const glm::vec3& t, float& lt) {
+                            glm::vec3 vA2 = ha.velocity + glm::cross(ha.angular_velocity, rA);
+                            glm::vec3 vB2 = hb.velocity + glm::cross(hb.angular_velocity, rB);
+                            float vt  = glm::dot(vA2 - vB2, t);
+                            float k_t = effInvMass(ha.inv_mass, invIA, rA, t)
+                                      + effInvMass(hb.inv_mass, invIB, rB, t);
+                            if (k_t < 1e-7f) return;
+                            float maxF = FRICTION_MU_OPT * lm.n;
+                            float lNew = glm::clamp(lt - vt / k_t, -maxF, maxF);
+                            float dL   = lNew - lt;
+                            lt         = lNew;
+                            glm::vec3 Jt = dL * t;
+                            ha.velocity         += Jt  * ha.inv_mass;
+                            ha.angular_velocity += invIA * glm::cross(rA,  Jt);
+                            hb.velocity         -= Jt  * hb.inv_mass;
+                            hb.angular_velocity -= invIB * glm::cross(rB,  Jt);
+                        };
 
-                    solveFriction(t1, lm.t1);
-                    solveFriction(t2, lm.t2);
+                        solveFriction(t1, lm.t1);
+                        solveFriction(t2, lm.t2);
+                    }
                 }
             }
 
