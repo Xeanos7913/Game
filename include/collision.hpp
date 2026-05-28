@@ -108,7 +108,7 @@ struct Polytope : Component {
     // Optional: Get a specific face plane in world space
     PolyPlane getPlaneByIndex(int faceIndex) const {
         if (faceIndex >= 0 && faceIndex < planes.size()) {
-            return (planes[faceIndex]);
+            return (toWorldSpace(planes[faceIndex]));
         }
         return PolyPlane{glm::vec3(0), glm::vec3(0)};
     }
@@ -955,13 +955,12 @@ std::vector<glm::vec3> clipFaceAgainstReference(const PolygonalFace& incidentFac
     const float epsilon = 0.001f;
 
     for (int i = 0; i < referenceCollider.faces.size(); i++) {
-        auto face = getFaceByIndex(referenceCollider, i);
-
-        glm::vec3 n = face.getFaceNormal();
+        auto face = referenceCollider.getPlaneByIndex(i);
+        glm::vec3 n = face.normal;
 
         if (glm::length(n) < epsilon) continue;
 
-        glm::vec3 P0 = face.faceVertices[0];
+        glm::vec3 P0 = face.point;
 
         std::vector<glm::vec3> inputVertices = clippedVertices;
         clippedVertices.clear();
