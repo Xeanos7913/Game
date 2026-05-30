@@ -2941,7 +2941,9 @@ struct Engine {
             }
 
             if(update) update();
-			processInput(scene->camera);
+			
+            if(!cursorEnabled) processInput(scene->camera);
+            
             drawFrame();
 
             glfwPollEvents();

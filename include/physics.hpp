@@ -107,7 +107,7 @@ struct InertiaTensorBuilder {
     }
 };
 
-const glm::vec3 GRAVITY = glm::vec3(0.0f, 4.0f, 0.0f);
+const glm::vec3 GRAVITY = glm::vec3(0.0f, 9.8f, 0.0f);
 //  Handle type 
 // Physics only knows about RbHandle. The game layer maps Entity→RbHandle.
 // This is just an index. No pointer, no virtual dispatch.
@@ -116,7 +116,7 @@ static constexpr RbHandle INVALID_RB = { UINT32_MAX };
 
 //  Hot data: touched every iteration of the solver 
 // These are the fields that resolveCollision and ode() read/write in hot loops.
-// Keeping them in separate arrays means a 50-iteration solver only streams
+// Keeping them in separate arrays means a N-iteration solver only streams
 // through the fields it actually uses — not padding or cold data.
 struct RbHot {
     // Linear
@@ -163,6 +163,12 @@ struct RbCold {
     std::string tag;
     // Geometry handle (index into a separate geometry store, not a pointer)
     uint32_t    collider_idx;
+};
+
+// Material data: read 
+struct RbMaterial {
+    float friction = 0.5f;
+    float restitution = 0.0f;
 };
 
 // 
@@ -310,18 +316,23 @@ using LambdaCache = std::unordered_map<PairCacheKey, ContactLambdas, PairCacheKe
 
 //  The world: three parallel arrays, same index = same body 
 struct PhysicsWorldSoA {
-    std::vector<RbHot>  hot;   // solver touches this 50x per frame
+    std::vector<RbHot>  hot;   // solver touches this N times per frame
     std::vector<RbWarm> warm;  // constraint setup touches this once per frame
     std::vector<RbCold> cold;  // almost never touched during simulation
-    ThreadPool threadPool{std::thread::hardware_concurrency()};
+    std::vector<RbMaterial> materials; // solver touches this N times per frame
+
+    ThreadPool threadPool{std::thread::hardware_concurrency()}; // for embarassingly parallel collision detection
+    
     uint32_t count = 0;
     std::vector<AnyConstraint> constraints;
     LambdaCache lambdaCache;
 
+    std::vector<Polytope*> colliders;
+
     RbHandle addBody(float mass, bool is_static,
                      const glm::vec3& pos, const glm::quat& rot,
                      const glm::mat3& local_inertia,
-                     uint32_t collider_idx,
+                     Polytope* collider,
                      const std::string& tag = "")
     {
         RbHot h{};
@@ -336,12 +347,13 @@ struct PhysicsWorldSoA {
         RbCold c{};
         c.mass         = mass;
         c.is_static    = is_static;
-        c.collider_idx = collider_idx;
+        c.collider_idx = colliders.size();
         c.tag          = tag;
 
         hot.push_back(h);
         warm.push_back(w);
         cold.push_back(c);
+        colliders.push_back(collider);
 
         return RbHandle{ count++ };
     }
@@ -352,6 +364,20 @@ struct PhysicsWorldSoA {
         const RbWarm& w = warm[i];
         glm::mat3 R = glm::mat3_cast(w.rotation);
         return R * w.local_inv_inertia * glm::transpose(R);
+    }
+
+    bool raycast(const glm::vec3& origin, const glm::vec3& direction, const float length, PhysicsRayHit& hit, const std::vector<uint32_t>& rbs_to_exclude){
+        PhysicsRay ray;
+        ray.origin = origin;
+        ray.direction = direction;
+        ray.length = length;
+        for(size_t i = 0; i < cold.size(); i++){
+            if(std::find(rbs_to_exclude.begin(), rbs_to_exclude.end(), i) != rbs_to_exclude.end()) continue;
+            if(RayIntersectPolytope(ray, *colliders[i], hit)){
+                return true;
+            }
+        }
+        return false;
     }
 };
 
@@ -672,7 +698,7 @@ static constexpr float PENETRATION_SLOP_OPT   = 0.001f;
 static constexpr float RESTITUTION_OPT        = 0.0f;
 static constexpr float RESTITUTION_THRESH_OPT = 1.0f;
 static constexpr float FRICTION_MU_OPT        = 0.5f;
-static constexpr float PSEUDO_BETA_OPT        = 0.8f;
+static constexpr float PSEUDO_BETA_OPT        = 0.1f;
 
 //  Gravity pass 
 // Before: for each obj → chase Entity* → chase Rigidbody* → applyForce()
@@ -1104,25 +1130,50 @@ inline void solveVelocityConstraints(
                 }
             }
 
-            //  Pass 2: position (pseudo-impulse) 
+            // Pass 2: position (pseudo-impulse)
             {
                 float C = pair.depth - PENETRATION_SLOP_OPT;
                 if (C > 0.f) {
-                    glm::vec3 pvA = ha.pseudo_velocity
-                                  + glm::cross(ha.pseudo_angular_velocity, rA);
-                    glm::vec3 pvB = hb.pseudo_velocity
-                                  + glm::cross(hb.pseudo_angular_velocity, rB);
-                    float pvRel   = glm::dot(pvA - pvB, n);
-                    float bias    = PSEUDO_BETA_OPT / dt * C;
-                    float pLNew   = std::max(lm.pn + (bias - pvRel) / k_n, 0.f);
-                    float dpL     = pLNew - lm.pn;
-                    lm.pn         = pLNew;
 
-                    glm::vec3 pJ  = dpL * n;
-                    ha.pseudo_velocity         += pJ  * ha.inv_mass;
-                    ha.pseudo_angular_velocity += invIA * glm::cross(rA,  pJ);
-                    hb.pseudo_velocity         -= pJ  * hb.inv_mass;
-                    hb.pseudo_angular_velocity -= invIB * glm::cross(rB,  pJ);
+                    // --- dynamic beta ---------------------------------------------------
+                    // 1. depth term: ramp from beta_min to beta_max over [0, C_ref]
+                    constexpr float BETA_MIN       = 0.05f;
+                    constexpr float BETA_MAX       = 0.80f;
+                    constexpr float C_REF          = 0.05f;   // 5 cm — "large" penetration
+                    constexpr float BETA_VEL_SCALE = 0.25f;   // tune: how much closing speed matters
+
+                    float tDepth    = glm::clamp(C / C_REF, 0.f, 1.f);
+                    float betaDepth = BETA_MIN + (BETA_MAX - BETA_MIN) * tDepth;
+
+                    // 2. velocity term: closing speed (in metres) adds urgency
+                    //    vRel_n is already computed above (and is negative when closing)
+                    //    Re-read here since velocity impulse may have changed ha/hb.velocity
+                    {
+                        glm::vec3 vA_cur = ha.velocity + glm::cross(ha.angular_velocity, rA);
+                        glm::vec3 vB_cur = hb.velocity + glm::cross(hb.angular_velocity, rB);
+                        float vRel_n_cur = glm::dot(vA_cur - vB_cur, n);
+                        float vClose     = glm::max(-vRel_n_cur, 0.f);   // only closing
+                        float betaVel    = BETA_VEL_SCALE * vClose * dt; // dimensionless contribution
+
+                        float beta = glm::clamp(betaDepth + betaVel, BETA_MIN, BETA_MAX);
+
+                        // ------------------------------------------------------------
+                        glm::vec3 pvA   = ha.pseudo_velocity
+                                        + glm::cross(ha.pseudo_angular_velocity, rA);
+                        glm::vec3 pvB   = hb.pseudo_velocity
+                                        + glm::cross(hb.pseudo_angular_velocity, rB);
+                        float pvRel     = glm::dot(pvA - pvB, n);
+                        float bias      = beta / dt * C;
+                        float pLNew     = std::max(lm.pn + (bias - pvRel) / k_n, 0.f);
+                        float dpL       = pLNew - lm.pn;
+                        lm.pn           = dpL;  // ← see note below
+
+                        glm::vec3 pJ    = dpL * n;
+                        ha.pseudo_velocity         += pJ  * ha.inv_mass;
+                        ha.pseudo_angular_velocity += invIA * glm::cross(rA,  pJ);
+                        hb.pseudo_velocity         -= pJ  * hb.inv_mass;
+                        hb.pseudo_angular_velocity -= invIB * glm::cross(rB,  pJ);
+                    }
                 }
             }
         }
