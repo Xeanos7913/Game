@@ -106,10 +106,10 @@ bool LoadOBJMesh(
 // The centre of mass sits slightly above the bottom face so the
 // suspension rays reach the ground without the chassis intersecting it.
 static std::vector<glm::vec3> make_chassis_vertices() {
-    const float hw = 0.9f;   // half-width  (X)
-    const float hh = 0.4f;   // half-height (Y)
-    const float hl = 2.0f;   // half-length (Z)
- 
+    const float hw = 1.0f;   // wider
+    const float hh = 0.25f;  // much lower
+    const float hl = 2.2f;   // longer
+
     return {
         { -hw, -hh, -hl }, {  hw, -hh, -hl },
         {  hw, -hh,  hl }, { -hw, -hh,  hl },

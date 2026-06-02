@@ -85,24 +85,53 @@ struct DriveConfig {
 // ============================================================
 
 struct SteeringConfig {
-    float max_steer_angle;  // Maximum wheel steer angle, radians. ~0.45 rad (≈25°) is a good start.
-
-    float steer_speed;      // How fast the steer angle moves toward target, radians/second.
-                            // High = snappy, Low = sluggish/realistic.
-
-    float grip_force;       // Lateral friction force magnitude, Newtons.
-                            // Applied opposing lateral (sideways) velocity while grounded.
-                            // This IS your cornering. Higher = tighter turns, less drift.
-
-    float slide_grip_force; // Lateral friction while powerslide is active.
-                            // Should be much lower than grip_force (e.g. 10–20% of it).
-                            // This is the "zero out lateral friction" switch from our design.
-
+    float max_steer_angle;  // Maximum wheel steer angle, radians. ~0.45 rad (≈25°).
+    float steer_speed;      // How fast steer angle moves toward target, radians/second.
     float steer_speed_falloff; // Fraction [0,1] by which steer angle is reduced at top speed.
-                               // Simulates high-speed steering stability without a full speed-steer curve.
-                               // 0 = no falloff, 1 = no steering at top speed.
+ 
+    // ---- Coulomb friction coefficients ----
+    //
+    // Lateral grip is modelled as Coulomb (dry) friction:
+    //   max static friction  = mu_static  * normal_force
+    //   kinetic friction     = mu_kinetic * normal_force
+    //
+    // mu_static  > mu_kinetic always — this difference is the hysteresis that
+    // makes breakaway self-sustaining: more force needed to break loose than
+    // to maintain a slide. Without it, the tyre would oscillate between
+    // grip and slip every frame instead of holding a stable drift.
+    //
+    // Typical values for a performance tyre on tarmac:
+    //   mu_static  ≈ 1.0 – 1.4
+    //   mu_kinetic ≈ 0.7 – 1.0
+    //
+    // For an arcade vehicle: push mu_static higher (1.5–2.0) to allow harder
+    // cornering before breakaway. Lower mu_kinetic (0.4–0.6) gives a more
+    // dramatic, slidy drift once loose.
+    float mu_static;        // Static friction coefficient. Breakaway threshold.
+    float mu_kinetic;       // Kinetic friction coefficient. Force while sliding.
+                            // Must be < mu_static.
+ 
+    // ---- Powerslide ----
+    // Powerslide artificially lowers the effective mu_static to zero,
+    // forcing all wheels into kinetic regime immediately.
+    // mu_kinetic_slide: the kinetic coefficient while powerslide is held.
+    // Lower than normal mu_kinetic for a more dramatic slide.
+    float mu_kinetic_slide; // Kinetic friction while powerslide active. ~0.2–0.4.
+ 
+    // ---- Re-grip threshold ----
+    float slide_stop_speed; // Lateral speed (m/s) below which a sliding wheel
+                            // re-engages static friction. ~0.5–1.0 m/s.
+                            // Prevents tyre chattering at near-zero slip.
+ 
+    // ---- Legacy force overrides (optional, default 0 = disabled) ----
+    //
+    // When non-zero, these bypass the Coulomb model entirely and apply a
+    // fixed force budget per wheel regardless of normal load. Useful for
+    // rapid prototyping or surfaces where load-independence is desired.
+    // Set both to 0 to use the Coulomb model (recommended).
+    float grip_force;       // N, lateral force budget while gripping. 0 = use Coulomb.
+    float slide_grip_force; // N, lateral force budget while powersliding. 0 = use Coulomb.
 };
-
 
 // ============================================================
 //  AIR CONFIG  (cold)
@@ -231,28 +260,43 @@ struct VehicleInput {
 
 struct WheelContactState {
     bool      has_contact;          // Did the suspension raycast hit something?
-
+ 
     // ---- Contact geometry ----
     glm::vec3 contact_point;        // World-space point where the tyre touches the ground.
     glm::vec3 contact_normal;       // World-space surface normal at contact_point.
     float     contact_distance;     // Distance from raycast origin to contact_point.
-
+ 
     // ---- Suspension state ----
     float     compression;          // How much the spring is compressed from rest_length.
                                     // Positive = compressed. Zero = at rest. Negative = extended.
     float     compression_velocity; // Time derivative of compression (used for damper term).
                                     // Positive = compressing. Negative = extending.
-
+    float     normal_force;         // Suspension spring force magnitude this frame, Newtons.
+                                    // Written by suspension pass, read by steering pass.
+                                    // This is the wheel's share of the vehicle's weight —
+                                    // the load that determines how much friction is available.
+ 
     // ---- Computed each frame for the drive/steer passes ----
     glm::vec3 world_axle_pos;       // World-space position of the axle attachment.
     glm::vec3 world_wheel_forward;  // World-space wheel forward (accounting for steer angle).
     glm::vec3 world_contact_vel;    // Velocity of chassis at contact_point (v + ω × r).
                                     // Used by grip and drive passes.
-
+ 
     float     ground_friction;      // Friction coefficient of the hit surface material.
                                     // Read from collision material or defaulted to 1.0.
+ 
+    // ---- Tyre friction state (warm — persists across frames) ----
+    bool      wheel_sliding;        // Is this wheel currently in kinetic friction regime?
+                                    // Set true when static friction limit is exceeded.
+                                    // Set false when lateral speed drops near zero.
+                                    // Persists across frames to create the static/kinetic
+                                    // hysteresis that makes drift self-sustaining.
+ 
+    // ---- Sequential impulse state (persists across SI iterations) ----
+    float     lambda_accumulated;   // Total lateral grip impulse applied this frame, Ns.
+                                    // Reset to 0 at the start of each steering pass.
+                                    // Clamped to friction budget each iteration.
 };
-
 
 // ============================================================
 //  GRAPPLE STATE  (warm — persists across frames)
@@ -554,12 +598,17 @@ void vehicle_suspension_pass(Vehicle& v, float dt) {
  
         // ---- Compression velocity ----
         //
-        // Project contact-point velocity onto the spring axis.
-        // spring_axis points away from ground toward chassis.
-        // dot(vel, spring_axis) > 0  → chassis moving away from ground → extending → comp_vel < 0
-        // dot(vel, spring_axis) < 0  → chassis moving toward ground   → compressing → comp_vel > 0
-        float chassis_vel_proj = glm::dot(ws.world_contact_vel, spring_axis);
-        float comp_vel         = -chassis_vel_proj;
+        // The spring connects two endpoints: the axle attachment (moves with chassis)
+        // and the contact patch (stationary — it's the ground).
+        // Rate of spring length change = velocity of axle along spring axis.
+        // We use ws.world_axle_pos to get velocity at the axle, not the contact point.
+        //
+        // spring_axis points toward chassis (upward on flat ground).
+        // dot(v_axle, spring_axis) > 0  → axle moving away from ground → extending → comp_vel < 0
+        // dot(v_axle, spring_axis) < 0  → axle moving toward ground    → compressing → comp_vel > 0
+        glm::vec3 axle_vel         = velocity_at_point(v, ws.world_axle_pos);
+        float     chassis_vel_proj = glm::dot(axle_vel, spring_axis);
+        float     comp_vel         = -chassis_vel_proj;
  
         ws.compression_velocity     = comp_vel;
         v.state.prev_compression[i] = ws.compression;
@@ -572,6 +621,7 @@ void vehicle_suspension_pass(Vehicle& v, float dt) {
         // Force direction is the spring axis — the chassis orientation's suspension
         // direction, not the surface normal.
         glm::vec3 suspension_force = spring_axis * f_total;
+        ws.normal_force = f_total;  // store for friction model in steering pass
         apply_force_at_point(v, suspension_force, ws.contact_point);
     }
 }
@@ -592,19 +642,27 @@ void vehicle_suspension_pass(Vehicle& v, float dt) {
 //  This prevents infinite acceleration without needing drag forces.
 // ============================================================
 
+ 
 void vehicle_drive_pass(Vehicle& v, float dt) {
     const DriveConfig& dc = v.config.drive;
-
-    // ---- Chassis forward direction ----
-    glm::vec3 forward = local_to_world_dir(v, glm::vec3(0, 0, 1));
-    glm::vec3 vel     = chassis_velocity(v);
-
-    // Speed along forward axis (signed: negative when reversing).
-    float forward_speed = glm::dot(vel, forward);
-
+ 
+    // ---- Chassis forward direction projected onto ground plane ----
+    // Same reasoning as the steering pass: chassis local forward tilts with the car.
+    // Projecting onto the ground plane keeps drive force horizontal so it doesn't
+    // fight the suspension or produce spurious pitch torques when tilted.
+    glm::vec3 world_up       = glm::vec3(0.0f, 1.0f, 0.0f);
+    glm::vec3 chassis_fwd    = local_to_world_dir(v, glm::vec3(0, 0, 1));
+    glm::vec3 forward        = chassis_fwd - world_up * glm::dot(chassis_fwd, world_up);
+    float     forward_len    = glm::length(forward);
+    if (forward_len > 1e-4f) forward /= forward_len;
+    else forward = chassis_fwd; // nearly vertical chassis — fall back to raw forward
+ 
+    glm::vec3 vel         = chassis_velocity(v);
+    float     forward_speed = glm::dot(vel, forward);
+ 
     // ---- Ground drive ----
     if (v.state.loco_state == LocoState::GROUNDED && v.state.grounded_wheel_count > 0) {
-
+ 
         // Soft speed cap: scale drive force down as we approach top_speed.
         // Using a simple linear falloff: factor = 1 - (speed / top_speed), clamped [0,1].
         float speed_factor = 1.0f;
@@ -614,11 +672,11 @@ void vehicle_drive_pass(Vehicle& v, float dt) {
             // Reverse: cap at reverse_speed (forward_speed is negative when reversing)
             speed_factor = glm::clamp(1.0f - (-forward_speed / dc.reverse_speed), 0.0f, 1.0f);
         }
-
+ 
         // Net drive input (throttle pushes forward, brake pushes back for reverse).
         float drive_input = v.input.throttle - v.input.brake;
         float force_mag   = drive_input * dc.drive_force * speed_factor;
-
+ 
         // Braking: if throttle is zero and brake is pressed while moving forward,
         // apply a decelerating force opposing velocity instead.
         bool moving_forward  = forward_speed > 0.1f;
@@ -626,24 +684,17 @@ void vehicle_drive_pass(Vehicle& v, float dt) {
         if (braking) {
             force_mag = -v.input.brake * dc.brake_force;
         }
-
+ 
         glm::vec3 drive_force_vec = forward * force_mag;
-
-        // Apply at each driven wheel contact point (distributes torque naturally).
-        uint32_t driven_count = 0;
-        for (uint32_t i = 0; i < v.config.wheel_count; ++i) {
-            if (v.config.wheels[i].driven && v.state.wheels[i].has_contact) ++driven_count;
-        }
-        if (driven_count > 0) {
-            glm::vec3 per_wheel_force = drive_force_vec / (float)driven_count;
-            for (uint32_t i = 0; i < v.config.wheel_count; ++i) {
-                if (v.config.wheels[i].driven && v.state.wheels[i].has_contact) {
-                    apply_force_at_point(v, per_wheel_force, v.state.wheels[i].contact_point);
-                }
-            }
-        }
+ 
+        // Apply as a central force for the same reason as grip:
+        // applying at contact points when tilted creates large torque arms
+        // that produce spurious pitch torques and destabilise the chassis.
+        // Drive force models aggregate powertrain output — central application
+        // is correct for an arcade vehicle model.
+        apply_central_force(v, drive_force_vec);
     }
-
+ 
     // ---- Boost ----
     // Boost is a direct central force, active in any state.
     if (v.input.boost && v.state.boost_remaining > 0.0f) {
@@ -686,95 +737,126 @@ void vehicle_steering_pass(Vehicle& v, float dt) {
     float max_delta = sc.steer_speed * dt;
     v.state.current_steer_angle += glm::clamp(delta, -max_delta, max_delta);
  
-    // ---- Lateral grip force ----
     if (v.state.loco_state != LocoState::GROUNDED || v.state.grounded_wheel_count == 0) return;
+    //
+    // Coulomb (dry) friction has two regimes per wheel:
+    //
+    //  STATIC  (wheel_sliding == false):
+    //    The tyre grips. We attempt to fully cancel lateral velocity via SI.
+    //    The impulse needed is lambda_cancel = -lat_speed * m_eff.
+    //    If |lambda_cancel| <= mu_static * normal_force * dt → apply it fully.
+    //    The tyre holds. No sliding.
+    //    If |lambda_cancel| >  mu_static * normal_force * dt → tyre breaks loose.
+    //    wheel_sliding = true. Apply kinetic impulse this frame.
+    //
+    //  KINETIC (wheel_sliding == true):
+    //    The tyre slides. We apply a fixed impulse = mu_kinetic * normal_force * dt
+    //    opposing the lateral velocity direction. We do NOT try to cancel velocity —
+    //    the tyre is sliding and can only provide a constant friction force.
+    //    If |lat_speed| < slide_stop_speed → re-engage static. wheel_sliding = false.
+    //
+    // The hysteresis (mu_static > mu_kinetic) means once sliding starts, the
+    // kinetic force alone is insufficient to cancel lateral velocity in one frame,
+    // so the wheel stays in kinetic regime naturally — drift is self-sustaining.
+    //
+    // Powerslide: forces wheel_sliding = true regardless of normal force,
+    // and uses mu_kinetic_slide (lower) as the kinetic coefficient.
  
-    // Choose grip strength based on powerslide state.
-    v.state.is_sliding = v.input.powerslide && v.state.loco_state == LocoState::GROUNDED;
-    float grip = v.state.is_sliding ? sc.slide_grip_force : sc.grip_force;
+    bool  powerslide  = v.input.powerslide && v.state.loco_state == LocoState::GROUNDED;
+    v.state.is_sliding = powerslide;
  
-    // ---- Per-wheel lateral grip force ----
-    //
-    // Rather than one global chassis-right axis, we resolve grip independently
-    // at each grounded wheel in that wheel's own contact frame. This means:
-    //
-    //   1. The lateral axis comes from the contact geometry, not the chassis
-    //      orientation — so tilt doesn't skew the measurement.
-    //   2. We measure velocity at the contact point (v_cm + ω × r), not CoM
-    //      velocity — so the torque from apply_force_at_point is consistent
-    //      with the force: together they correctly exchange linear and angular
-    //      momentum without injecting phantom energy.
-    //   3. Each wheel contributes independently — a lifted wheel contributes
-    //      nothing, so partial contact is handled naturally.
-    //
-    // Contact frame per wheel:
-    //   forward = world_wheel_forward  (rolling direction, already steered)
-    //   normal  = contact_normal       (away from surface toward chassis)
-    //   lateral = cross(forward, normal)  — perpendicular to both, in the
-    //                                       surface plane. This is the axis
-    //                                       tyre friction opposes.
-    //
-    // The grip force per wheel cancels as much lateral velocity at that
-    // contact point as the per-wheel grip budget allows, then applies it
-    // back at the contact point so the torque arm is geometrically sound.
- 
-    v.state.is_sliding = v.input.powerslide && v.state.loco_state == LocoState::GROUNDED;
-    float grip_per_wheel = (v.state.is_sliding ? sc.slide_grip_force : sc.grip_force)
-                           / (float)v.state.grounded_wheel_count;
+    // Reset accumulated impulse for this frame's SI solve
+    for (uint32_t i = 0; i < v.config.wheel_count; ++i)
+        v.state.wheels[i].lambda_accumulated = 0.0f;
  
     for (uint32_t i = 0; i < v.config.wheel_count; ++i) {
-        const WheelContactState& ws = v.state.wheels[i];
-        if (!ws.has_contact) continue;
+        WheelContactState& ws = v.state.wheels[i];
+        if (!ws.has_contact) {
+            ws.wheel_sliding = false; // reset on lift-off
+            continue;
+        }
  
-        // ---- Wheel contact frame ----
-        glm::vec3 wheel_fwd = ws.world_wheel_forward;                   // already normalised
-        glm::vec3 normal    = ws.contact_normal;                        // already normalised, toward chassis
+        // ---- Contact frame ----
+        glm::vec3 wheel_fwd = ws.world_wheel_forward;
+        glm::vec3 normal    = ws.contact_normal;
         glm::vec3 lateral   = glm::normalize(glm::cross(wheel_fwd, normal));
-        // lateral is perpendicular to the rolling direction and lies in the contact plane.
-        // This is the axis the tyre resists sliding along.
  
-        // ---- Velocity at this contact point ----
-        // Use ws.world_contact_vel (already computed in raycast pass as v_cm + ω × r).
-        // This is more accurate than CoM velocity alone when the chassis is rotating.
-        float lat_speed = glm::dot(ws.world_contact_vel, lateral);
+        // ---- Effective mass ----
+        glm::vec3 r         = ws.contact_point - chassis_position(v);
+        glm::vec3 r_cross_n = glm::cross(r, lateral);
+        glm::mat3 R         = glm::mat3_cast(chassis_rotation(v));
+        glm::mat3 I_inv     = R * v.world->warm[v.chassis.idx].local_inv_inertia * glm::transpose(R);
+        float inv_m_eff     = v.world->hot[v.chassis.idx].inv_mass
+                            + glm::dot(r_cross_n, I_inv * r_cross_n);
+        float m_eff         = 1.0f / inv_m_eff;
  
-        // ---- Effective mass at this contact point ----
-        //
-        // A force applied at a point offset from the CoM accelerates both
-        // linear and angular DOFs simultaneously. The actual resistance to
-        // that force — the effective mass — is less than the chassis mass
-        // because some of the impulse goes into rotation rather than
-        // linear translation.
-        //
-        // Derivation: for a constraint impulse J along axis n at point p:
-        //   Δv_linear  = J / m
-        //   Δω         = I⁻¹ · (r × (J·n))
-        //   Δv_at_p    = Δv_linear + Δω × r
-        //              = J·n/m + (I⁻¹·(r×n)) × r
-        //
-        // Setting Δv_at_p = J / m_eff and solving:
-        //   1/m_eff = 1/m + (r × n)ᵀ · I⁻¹ · (r × n)
-        //
-        // Using m_eff instead of m means the computed impulse exactly
-        // cancels the lateral velocity at this contact point this frame,
-        // with no overshoot regardless of the torque arm length.
-        glm::vec3 r          = ws.contact_point - chassis_position(v);
-        glm::vec3 r_cross_n  = glm::cross(r, lateral);
-        glm::mat3 R          = glm::mat3_cast(chassis_rotation(v));
-        glm::mat3 I_inv      = R * v.world->warm[v.chassis.idx].local_inv_inertia * glm::transpose(R);
-        float     inv_m_eff  = v.world->hot[v.chassis.idx].inv_mass
-                             + glm::dot(r_cross_n, I_inv * r_cross_n);
-        float     m_eff      = 1.0f / inv_m_eff;
+        // ---- Current lateral velocity at contact point ----
+        // Read live so Gauss-Seidel corrections from earlier wheels are included.
+        glm::vec3 v_contact = velocity_at_point(v, ws.contact_point);
+        float     lat_speed = glm::dot(v_contact, lateral);
  
-        // ---- Grip force magnitude ----
-        // Cancel force = m_eff * lat_speed / dt:
-        // the force needed to zero lateral velocity at this contact point
-        // in one timestep, accounting for both linear and rotational response.
-        // Clamped to per-wheel grip budget so we never exceed friction limits.
-        float cancel_force = -lat_speed * m_eff / dt;
-        float clamped      = glm::clamp(cancel_force, -grip_per_wheel, grip_per_wheel);
+        // ---- Friction limits ----
+        // Scale by ground_friction so ice/dirt surfaces reduce grip automatically.
+        float mu_k   = (powerslide ? sc.mu_kinetic_slide : sc.mu_kinetic)
+                     * ws.ground_friction;
+        float mu_s   = powerslide ? 0.0f  // powerslide forces kinetic immediately
+                                  : sc.mu_static * ws.ground_friction;
  
-        apply_force_at_point(v, 0.3f * lateral * clamped, ws.contact_point);
+        float kinetic_impulse_mag = mu_k * ws.normal_force * dt; // Ns, always positive
+        float static_impulse_max  = mu_s * ws.normal_force * dt; // Ns, breakaway threshold
+ 
+        // ---- Static / kinetic state machine ----
+        float lambda_delta = 0.0f;
+ 
+        if (!ws.wheel_sliding) {
+            // --- Static regime: attempt full velocity cancellation ---
+            float lambda_cancel = -lat_speed * m_eff;
+ 
+            if (glm::abs(lambda_cancel) <= static_impulse_max) {
+                // Within static limit — tyre grips, full cancellation.
+                lambda_delta = lambda_cancel;
+            } else {
+                // Exceeds static limit — tyre breaks loose into kinetic.
+                ws.wheel_sliding = true;
+                // Apply kinetic impulse this frame (opposing lateral velocity).
+                lambda_delta = -glm::sign(lat_speed) * kinetic_impulse_mag;
+            }
+        }
+ 
+        if (ws.wheel_sliding) {
+            // --- Kinetic regime: fixed force opposing lateral velocity ---
+            if (glm::abs(lat_speed) < sc.slide_stop_speed) {
+                // Nearly stopped laterally — re-engage static friction.
+                ws.wheel_sliding = false;
+                // Cancel remaining lateral velocity (it's small, within static budget).
+                lambda_delta = -lat_speed * m_eff;
+            } else {
+                // Still sliding — constant kinetic friction opposing slide direction.
+                lambda_delta = -glm::sign(lat_speed) * kinetic_impulse_mag;
+            }
+        }
+ 
+        // ---- Accumulated impulse clamping ----
+        // Clamp total impulse to kinetic budget as a safety ceiling.
+        // Static case is already within budget by construction above,
+        // but the clamp prevents any floating point overshoot.
+        float lambda_new   = glm::clamp(ws.lambda_accumulated + lambda_delta,
+                                        -kinetic_impulse_mag, kinetic_impulse_mag);
+ 
+        // Override ceiling for static case: static can deliver up to static_impulse_max
+        if (!ws.wheel_sliding)
+            lambda_new = glm::clamp(ws.lambda_accumulated + lambda_delta,
+                                    -static_impulse_max, static_impulse_max);
+ 
+        float lambda_apply = lambda_new - ws.lambda_accumulated;
+        ws.lambda_accumulated = lambda_new;
+ 
+        if (glm::abs(lambda_apply) < VEHICLE_EPS) continue;
+ 
+        // ---- Apply impulse ----
+        glm::vec3 impulse = lateral * lambda_apply;
+        apply_linear_impulse(v, impulse);
+        apply_angular_impulse(v, glm::cross(r, impulse));
     }
 }
 
@@ -843,7 +925,6 @@ void vehicle_air_control_pass(Vehicle& v, float dt) {
                          + world_yaw   * new_yaw
                          + world_roll  * new_roll;
 }
-
 
 // ============================================================
 //  PASS 6: JUMP
