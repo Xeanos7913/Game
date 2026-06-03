@@ -102,6 +102,8 @@ inline VehicleConfig make_default_vehicle_config() {
     cfg.steering.max_steer_angle      = 0.45f;   // radians ≈ 26°
     cfg.steering.steer_speed          = 4.0f;    // rad/s
     cfg.steering.steer_speed_falloff  = 0.35f;
+    cfg.steering.lat_slop = 0.01f;
+    cfg.steering.baumgarte_lateral = 0.5f;
  
     // Coulomb friction coefficients.
     // mu_static > mu_kinetic — the gap is the hysteresis that sustains drift.

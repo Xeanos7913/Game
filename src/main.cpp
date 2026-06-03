@@ -382,6 +382,7 @@ int main(void) {
     cube1->addComponent(rb1);
     cube1->addComponent(mesh1);
     engine.scene->addEntity(cube1);
+    auto ground = engine.scene->entities.back().get();
 
     PointLight light;
     light.color = glm::vec3(1.0f);
@@ -553,6 +554,9 @@ int main(void) {
         vehicle_update(player_vehicle, engine.deltaTime);
         update(pwSOA, engine.scene->entities, engine.deltaTime);
         vehicle_update_wheel_transforms(player_vehicle, player_wheel_entities);
+
+        auto gp = ground->transform.getPosition();
+        ground->transform.setPosition({pwSOA.warm[player_vehicle.chassis.idx].position.x, gp.y, pwSOA.warm[player_vehicle.chassis.idx].position.z});
 
         if(engine.isKeyPressed(GLFW_KEY_M)){
             count++;

@@ -131,6 +131,9 @@ struct SteeringConfig {
     // Set both to 0 to use the Coulomb model (recommended).
     float grip_force;       // N, lateral force budget while gripping. 0 = use Coulomb.
     float slide_grip_force; // N, lateral force budget while powersliding. 0 = use Coulomb.
+
+    float lat_slop;         // e.g. 0.01f m/s  — dead zone below which no correction is applied
+    float baumgarte_lateral; // e.g. 0.8f       — fraction of error corrected per frame
 };
 
 // ============================================================
@@ -641,66 +644,203 @@ void vehicle_suspension_pass(Vehicle& v, float dt) {
 //  Soft speed cap: drive force fades as speed approaches top_speed.
 //  This prevents infinite acceleration without needing drag forces.
 // ============================================================
-
- 
-void vehicle_drive_pass(Vehicle& v, float dt) {
+void vehicle_drive_pass(Vehicle& v, float dt)
+{
     const DriveConfig& dc = v.config.drive;
- 
-    // ---- Chassis forward direction projected onto ground plane ----
-    // Same reasoning as the steering pass: chassis local forward tilts with the car.
-    // Projecting onto the ground plane keeps drive force horizontal so it doesn't
-    // fight the suspension or produce spurious pitch torques when tilted.
-    glm::vec3 world_up       = glm::vec3(0.0f, 1.0f, 0.0f);
-    glm::vec3 chassis_fwd    = local_to_world_dir(v, glm::vec3(0, 0, 1));
-    glm::vec3 forward        = chassis_fwd - world_up * glm::dot(chassis_fwd, world_up);
-    float     forward_len    = glm::length(forward);
-    if (forward_len > 1e-4f) forward /= forward_len;
-    else forward = chassis_fwd; // nearly vertical chassis — fall back to raw forward
- 
-    glm::vec3 vel         = chassis_velocity(v);
-    float     forward_speed = glm::dot(vel, forward);
- 
-    // ---- Ground drive ----
-    if (v.state.loco_state == LocoState::GROUNDED && v.state.grounded_wheel_count > 0) {
- 
-        // Soft speed cap: scale drive force down as we approach top_speed.
-        // Using a simple linear falloff: factor = 1 - (speed / top_speed), clamped [0,1].
-        float speed_factor = 1.0f;
-        if (v.input.throttle > 0.0f) {
-            speed_factor = glm::clamp(1.0f - (forward_speed / dc.top_speed), 0.0f, 1.0f);
-        } else if (v.input.brake > 0.0f) {
-            // Reverse: cap at reverse_speed (forward_speed is negative when reversing)
-            speed_factor = glm::clamp(1.0f - (-forward_speed / dc.reverse_speed), 0.0f, 1.0f);
+
+    if (v.state.loco_state != LocoState::GROUNDED ||
+        v.state.grounded_wheel_count == 0)
+    {
+        // Air boost still works.
+        if (v.input.boost && v.state.boost_remaining > 0.0f)
+        {
+            glm::vec3 fwd = local_to_world_dir(v, glm::vec3(0,0,1));
+            apply_central_force(v, fwd * dc.boost_force);
         }
- 
-        // Net drive input (throttle pushes forward, brake pushes back for reverse).
-        float drive_input = v.input.throttle - v.input.brake;
-        float force_mag   = drive_input * dc.drive_force * speed_factor;
- 
-        // Braking: if throttle is zero and brake is pressed while moving forward,
-        // apply a decelerating force opposing velocity instead.
-        bool moving_forward  = forward_speed > 0.1f;
-        bool braking         = v.input.brake > 0.0f && moving_forward && v.input.throttle < 0.01f;
-        if (braking) {
-            force_mag = -v.input.brake * dc.brake_force;
-        }
- 
-        glm::vec3 drive_force_vec = forward * force_mag;
- 
-        // Apply as a central force for the same reason as grip:
-        // applying at contact points when tilted creates large torque arms
-        // that produce spurious pitch torques and destabilise the chassis.
-        // Drive force models aggregate powertrain output — central application
-        // is correct for an arcade vehicle model.
-        apply_central_force(v, drive_force_vec);
+        return;
     }
- 
-    // ---- Boost ----
-    // Boost is a direct central force, active in any state.
-    if (v.input.boost && v.state.boost_remaining > 0.0f) {
-        glm::vec3 boost_force = forward * dc.boost_force;
-        apply_central_force(v, boost_force);
-        // Fuel consumed in state_update_pass.
+
+    float drive_input = v.input.throttle - v.input.brake;
+
+    // Count driven wheels.
+    uint32_t driven_wheels = 0;
+
+    for (uint32_t i = 0; i < v.config.wheel_count; ++i)
+    {
+        WheelContactState& ws = v.state.wheels[i];
+
+        if (!ws.has_contact)
+            continue;
+
+        // Replace with your drivetrain selection logic.
+        bool wheel_is_driven = true;
+
+        if (wheel_is_driven)
+            ++driven_wheels;
+    }
+
+    if (driven_wheels == 0)
+        return;
+
+    for (uint32_t i = 0; i < v.config.wheel_count; ++i)
+    {
+        WheelContactState& ws = v.state.wheels[i];
+
+        if (!ws.has_contact)
+            continue;
+
+        // Replace with your drivetrain selection logic.
+        bool wheel_is_driven = true;
+
+        if (!wheel_is_driven)
+            continue;
+
+        // ------------------------------------------------------------
+        // Contact frame
+        // ------------------------------------------------------------
+
+        glm::vec3 normal = ws.contact_normal;
+
+        glm::vec3 wheel_fwd = ws.world_wheel_forward;
+        wheel_fwd -= normal * glm::dot(wheel_fwd, normal);
+
+        float fwd_len = glm::length(wheel_fwd);
+
+        if (fwd_len < VEHICLE_EPS)
+            continue;
+
+        wheel_fwd /= fwd_len;
+
+        // ------------------------------------------------------------
+        // Effective mass
+        // ------------------------------------------------------------
+
+        glm::vec3 r =
+            ws.contact_point -
+            chassis_position(v);
+
+        glm::vec3 r_cross_f =
+            glm::cross(r, wheel_fwd);
+
+        glm::mat3 R =
+            glm::mat3_cast(chassis_rotation(v));
+
+        glm::mat3 I_inv =
+            R *
+            v.world->warm[v.chassis.idx].local_inv_inertia *
+            glm::transpose(R);
+
+        float inv_m_eff =
+            v.world->hot[v.chassis.idx].inv_mass +
+            glm::dot(r_cross_f,
+                     I_inv * r_cross_f);
+
+        if (inv_m_eff < VEHICLE_EPS)
+            continue;
+
+        float m_eff = 1.0f / inv_m_eff;
+
+        // ------------------------------------------------------------
+        // Current wheel velocity
+        // ------------------------------------------------------------
+
+        glm::vec3 v_contact =
+            velocity_at_point(v, ws.contact_point);
+
+        float long_speed =
+            glm::dot(v_contact, wheel_fwd);
+
+        // ------------------------------------------------------------
+        // Target speed
+        // ------------------------------------------------------------
+
+        float target_speed = 0.0f;
+
+        if (drive_input > 0.0f)
+        {
+            target_speed =
+                drive_input *
+                dc.top_speed;
+        }
+        else if (drive_input < 0.0f)
+        {
+            target_speed =
+                drive_input *
+                dc.reverse_speed;
+        }
+
+        float speed_error =
+            target_speed -
+            long_speed;
+
+        // Impulse required to reach target velocity.
+        float lambda =
+            speed_error *
+            m_eff;
+
+        // ------------------------------------------------------------
+        // Engine force limit
+        // ------------------------------------------------------------
+
+        float engine_impulse_limit =
+            glm::abs(drive_input) *
+            dc.drive_force *
+            dt;
+
+        engine_impulse_limit /=
+            static_cast<float>(driven_wheels);
+
+        lambda =
+            glm::clamp(lambda,
+                       -engine_impulse_limit,
+                        engine_impulse_limit);
+
+        // ------------------------------------------------------------
+        // Tire traction limit
+        // ------------------------------------------------------------
+
+        float traction_limit =
+            ws.normal_force *
+            v.config.steering.mu_static *
+            ws.ground_friction *
+            dt;
+
+        lambda =
+            glm::clamp(lambda,
+                       -traction_limit,
+                        traction_limit);
+
+        // ------------------------------------------------------------
+        // Apply impulse
+        // ------------------------------------------------------------
+
+        if (glm::abs(lambda) < VEHICLE_EPS)
+            continue;
+
+        glm::vec3 impulse =
+            wheel_fwd *
+            lambda;
+
+        apply_linear_impulse(v, impulse);
+        apply_angular_impulse(v,
+                              glm::cross(r, impulse));
+    }
+
+    // ------------------------------------------------------------
+    // Boost
+    // ------------------------------------------------------------
+
+    if (v.input.boost &&
+        v.state.boost_remaining > 0.0f)
+    {
+        glm::vec3 chassis_fwd =
+            local_to_world_dir(v,
+                               glm::vec3(0,0,1));
+
+        apply_central_force(
+            v,
+            chassis_fwd * dc.boost_force
+        );
     }
 }
 
@@ -738,16 +878,20 @@ void vehicle_steering_pass(Vehicle& v, float dt) {
     v.state.current_steer_angle += glm::clamp(delta, -max_delta, max_delta);
  
     if (v.state.loco_state != LocoState::GROUNDED || v.state.grounded_wheel_count == 0) return;
+ 
     //
     // Coulomb (dry) friction has two regimes per wheel:
     //
     //  STATIC  (wheel_sliding == false):
-    //    The tyre grips. We attempt to fully cancel lateral velocity via SI.
-    //    The impulse needed is lambda_cancel = -lat_speed * m_eff.
+    //    The tyre grips. We attempt to cancel lateral velocity above a slop
+    //    threshold via SI, scaled by a Baumgarte factor to prevent oscillation.
+    //    The impulse needed is lambda_cancel = -correctable_lat_speed * m_eff * baumgarte.
     //    If |lambda_cancel| <= mu_static * normal_force * dt → apply it fully.
     //    The tyre holds. No sliding.
     //    If |lambda_cancel| >  mu_static * normal_force * dt → tyre breaks loose.
-    //    wheel_sliding = true. Apply kinetic impulse this frame.
+    //    wheel_sliding = true. Apply kinetic impulse NEXT frame (this frame we
+    //    already set the flag; the else-branch handles the kinetic path from
+    //    the next iteration onward).
     //
     //  KINETIC (wheel_sliding == true):
     //    The tyre slides. We apply a fixed impulse = mu_kinetic * normal_force * dt
@@ -761,11 +905,24 @@ void vehicle_steering_pass(Vehicle& v, float dt) {
     //
     // Powerslide: forces wheel_sliding = true regardless of normal force,
     // and uses mu_kinetic_slide (lower) as the kinetic coefficient.
+    //
+    // Jitter prevention — two mechanisms work together:
+    //
+    //  1. SLOP BAND: lateral speeds inside [-lat_slop, +lat_slop] are treated
+    //     as zero for the purpose of computing the cancellation impulse. This
+    //     gives the solver a dead zone so it stops fighting sub-threshold noise.
+    //
+    //  2. BAUMGARTE FACTOR: even above the slop band we only correct a fraction
+    //     (baumgarte_lateral, 0..1) of the remaining error per frame. Correction
+    //     converges geometrically (residual × (1-b) each frame) rather than
+    //     slamming to zero, which would invert sign and oscillate under angular
+    //     coupling noise from other wheels.
+    //
  
     bool  powerslide  = v.input.powerslide && v.state.loco_state == LocoState::GROUNDED;
     v.state.is_sliding = powerslide;
  
-    // Reset accumulated impulse for this frame's SI solve
+    // Reset accumulated impulse for this frame's SI solve.
     for (uint32_t i = 0; i < v.config.wheel_count; ++i)
         v.state.wheels[i].lambda_accumulated = 0.0f;
  
@@ -806,29 +963,54 @@ void vehicle_steering_pass(Vehicle& v, float dt) {
         float static_impulse_max  = mu_s * ws.normal_force * dt; // Ns, breakaway threshold
  
         // ---- Static / kinetic state machine ----
+        //
+        // FIX 1: if/else-if instead of if/if.
+        //
+        // The original code used two separate `if (ws.wheel_sliding)` blocks,
+        // meaning a wheel that breaks loose this frame (static → kinetic
+        // transition) would execute BOTH branches: the static branch sets
+        // wheel_sliding=true and assigns lambda_delta, then the kinetic branch
+        // immediately runs again in the same frame and overwrites or
+        // double-processes it. Now the kinetic branch only runs for wheels that
+        // were ALREADY sliding at the start of this frame, which is the correct
+        // semantics. Newly broken wheels get kinetic treatment next frame.
+        //
         float lambda_delta = 0.0f;
  
         if (!ws.wheel_sliding) {
-            // --- Static regime: attempt full velocity cancellation ---
-            float lambda_cancel = -lat_speed * m_eff;
+            // --- Static regime: attempt partial velocity correction ---
+            //
+            // FIX 2a (slop band): ignore lateral speeds below lat_slop.
+            // Any residual inside the band is left alone — it is too small to
+            // matter visually and fighting it causes micro-oscillation.
+            float correctable = lat_speed
+                              - glm::clamp(lat_speed, -sc.lat_slop, sc.lat_slop);
+ 
+            // FIX 2b (Baumgarte): only correct a fraction of the remaining
+            // error. Converges in ~log(epsilon)/log(1-b) frames without
+            // overshoot, even when angular coupling from other wheels adds
+            // noise between iterations.
+            float lambda_cancel = -correctable * m_eff * sc.baumgarte_lateral;
  
             if (glm::abs(lambda_cancel) <= static_impulse_max) {
-                // Within static limit — tyre grips, full cancellation.
+                // Within static limit — tyre grips.
                 lambda_delta = lambda_cancel;
             } else {
                 // Exceeds static limit — tyre breaks loose into kinetic.
+                // Apply kinetic impulse this frame; full kinetic path takes
+                // over next frame via the else-branch.
                 ws.wheel_sliding = true;
-                // Apply kinetic impulse this frame (opposing lateral velocity).
                 lambda_delta = -glm::sign(lat_speed) * kinetic_impulse_mag;
             }
-        }
- 
-        if (ws.wheel_sliding) {
+        } else {
             // --- Kinetic regime: fixed force opposing lateral velocity ---
             if (glm::abs(lat_speed) < sc.slide_stop_speed) {
                 // Nearly stopped laterally — re-engage static friction.
+                // The residual is small (< slide_stop_speed * m_eff) so it is
+                // guaranteed to be within the static budget provided
+                // slide_stop_speed * m_eff_max < static_impulse_max (assert this
+                // in your config validation).
                 ws.wheel_sliding = false;
-                // Cancel remaining lateral velocity (it's small, within static budget).
                 lambda_delta = -lat_speed * m_eff;
             } else {
                 // Still sliding — constant kinetic friction opposing slide direction.
@@ -837,17 +1019,20 @@ void vehicle_steering_pass(Vehicle& v, float dt) {
         }
  
         // ---- Accumulated impulse clamping ----
-        // Clamp total impulse to kinetic budget as a safety ceiling.
-        // Static case is already within budget by construction above,
-        // but the clamp prevents any floating point overshoot.
+        //
+        // FIX 3: single clamp keyed on the current sliding state.
+        //
+        // The original code applied the kinetic ceiling unconditionally first,
+        // then overwrote it with the static ceiling for non-sliding wheels.
+        // Because mu_static >= mu_kinetic the first clamp was always the tighter
+        // (wrong) one for static wheels; the overwrite then loosened it back.
+        // The first clamp was therefore dead code for static wheels and
+        // misleadingly suggested a tighter constraint was enforced.
+        // One clamp with the correct ceiling avoids the confusion entirely.
+        //
+        float ceiling  = ws.wheel_sliding ? kinetic_impulse_mag : static_impulse_max;
         float lambda_new   = glm::clamp(ws.lambda_accumulated + lambda_delta,
-                                        -kinetic_impulse_mag, kinetic_impulse_mag);
- 
-        // Override ceiling for static case: static can deliver up to static_impulse_max
-        if (!ws.wheel_sliding)
-            lambda_new = glm::clamp(ws.lambda_accumulated + lambda_delta,
-                                    -static_impulse_max, static_impulse_max);
- 
+                                        -ceiling, ceiling);
         float lambda_apply = lambda_new - ws.lambda_accumulated;
         ws.lambda_accumulated = lambda_new;
  
