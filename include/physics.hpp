@@ -117,7 +117,7 @@ static constexpr RbHandle INVALID_RB = { UINT32_MAX };
 //  Hot data: touched every iteration of the solver 
 // These are the fields that resolveCollision and ode() read/write in hot loops.
 // Keeping them in separate arrays means a N-iteration solver only streams
-// through the fields it actually uses — not padding or cold data.
+// through the fields it actually uses, not padding or cold data.
 struct RbHot {
     // Linear
     glm::vec3 velocity;
@@ -358,12 +358,12 @@ struct PhysicsWorldSoA {
         return RbHandle{ count++ };
     }
 
-    // World-space inverse inertia — computed from warm data only.
+    // World-space inverse inertia computed from warm data only.
     // Inline so the compiler can fuse this into the constraint loop.
     glm::mat3 worldInvInertia(uint32_t i) const {
         const RbWarm& w = warm[i];
-        glm::mat3 R = glm::mat3_cast(w.rotation);
-        return R * w.local_inv_inertia * glm::transpose(R);
+        //glm::mat3 R = glm::mat3_cast(w.rotation);
+        return w.local_inv_inertia;
     }
 
     bool raycast(const glm::vec3& origin, const glm::vec3& direction, const float length, PhysicsRayHit& hit, const std::vector<uint32_t>& rbs_to_exclude){
@@ -694,7 +694,7 @@ struct Rigidbody : public Component {
     }
 };
 
-static constexpr float PENETRATION_SLOP_OPT   = 0.001f;
+static constexpr float PENETRATION_SLOP_OPT   = 0.0f;
 static constexpr float RESTITUTION_OPT        = 0.0f;
 static constexpr float RESTITUTION_THRESH_OPT = 1.0f;
 static constexpr float FRICTION_MU_OPT        = 0.5f;
@@ -788,8 +788,8 @@ PairCacheKey makeCacheKey(uint32_t rb_a, uint32_t rb_b,
     glm::mat3 Rt = glm::transpose(glm::mat3(world.warm[lo].rotation));   // inverse of orthonormal rotation
     glm::vec3 local = Rt * (worldPt - world.warm[lo].position);
 
-    // Quantise: 2 cm grid  →  stable across small jitter
-    constexpr float INV_CELL = 1.f / 0.02f;
+    // Quantise: 10 cm grid -> stable across small jitter
+    constexpr float INV_CELL = 1.f / 0.1f;
     return PairCacheKey{
         lo, hi,
         (int32_t)std::floor(local.x * INV_CELL),
@@ -1096,9 +1096,9 @@ inline void solveVelocityConstraints(
                         float e    = (std::abs(vRel_n) > RESTITUTION_THRESH_OPT)
                                      ? RESTITUTION_OPT : 0.f;
                         float rhs  = -(1.f + e) * vRel_n;
-                        float lNew = std::max(lm.n + rhs / k_n, 0.f);
-                        float dL   = lNew - lm.n;
-                        lm.n       = lNew;
+                        float lNew = std::max(rhs / k_n, 0.f);
+                        float dL   = lNew;
+                        lm.n       += lNew;
 
                         glm::vec3 J = dL * n;
                         ha.velocity         += J  * ha.inv_mass;
@@ -1138,7 +1138,7 @@ inline void solveVelocityConstraints(
                     // --- dynamic beta ---------------------------------------------------
                     // 1. depth term: ramp from beta_min to beta_max over [0, C_ref]
                     constexpr float BETA_MIN       = 0.05f;
-                    constexpr float BETA_MAX       = 0.80f;
+                    constexpr float BETA_MAX       = 1.0f;
                     constexpr float C_REF          = 0.05f;   // 5 cm — "large" penetration
                     constexpr float BETA_VEL_SCALE = 0.25f;   // tune: how much closing speed matters
 
@@ -1157,7 +1157,6 @@ inline void solveVelocityConstraints(
 
                         float beta = glm::clamp(betaDepth + betaVel, BETA_MIN, BETA_MAX);
 
-                        // ------------------------------------------------------------
                         glm::vec3 pvA   = ha.pseudo_velocity
                                         + glm::cross(ha.pseudo_angular_velocity, rA);
                         glm::vec3 pvB   = hb.pseudo_velocity
@@ -1166,7 +1165,7 @@ inline void solveVelocityConstraints(
                         float bias      = beta / dt * C;
                         float pLNew     = std::max(lm.pn + (bias - pvRel) / k_n, 0.f);
                         float dpL       = pLNew - lm.pn;
-                        lm.pn           = dpL;  // ← see note below
+                        lm.pn           = dpL;
 
                         glm::vec3 pJ    = dpL * n;
                         ha.pseudo_velocity         += pJ  * ha.inv_mass;
@@ -1206,18 +1205,7 @@ void update(PhysicsWorldSoA& world,
         for (auto& c : world.constraints)
             std::visit([&](auto& con){ con.solve(world); }, c);
     }
-
-    // revise warm start
-    world.lambdaCache.clear();
-    for (auto& cp : pairs) {
-        if (!cp.colliding) continue;
-        for (size_t ci = 0; ci < cp.manifold.size(); ++ci) {
-            PairCacheKey key = makeCacheKey(cp.rb_a, cp.rb_b,
-                                            cp.manifold[ci], world);
-            world.lambdaCache[key] = cp.lambdas[ci];
-        }
-    }
-
+    
     integrateAll(world, dt);
     updateEntities(world, entities);
 }

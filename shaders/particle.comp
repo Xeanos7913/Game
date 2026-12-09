@@ -1,0 +1,53 @@
+#version 460
+
+#extension GL_EXT_buffer_reference  : require
+#extension GL_EXT_buffer_reference2 : require
+
+layout(local_size_x = 256) in;
+
+struct ParticleSystem {
+    vec4  particle;
+    vec4  uvs;
+    vec4  color;
+    uint  textureIndex;
+    float speed;
+    vec3  direction;
+    float damping;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16)
+buffer ParticleSystemBuffer {
+    ParticleSystem systems[];
+};
+
+layout(push_constant) uniform PushConstants {
+    ParticleSystemBuffer systemsBuffer;
+    float dt;
+    uint particleCount;
+} pc;
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+
+    if (index >= pc.particleCount) {
+        return;
+    }
+
+    ParticleSystem particle = pc.systemsBuffer.systems[index];
+
+    vec3 dir = particle.direction;
+
+    float len2 = dot(dir, dir);
+
+    if (len2 > 1e-8) {
+        dir *= inversesqrt(len2);
+    } else {
+        dir = vec3(0.0);
+    }
+
+    particle.particle.xyz += dir * particle.speed * pc.dt;
+
+    particle.speed *= exp(-particle.damping * pc.dt);
+
+    pc.systemsBuffer.systems[index] = particle;
+}

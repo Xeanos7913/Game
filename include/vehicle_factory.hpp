@@ -35,7 +35,7 @@ inline VehicleConfig make_default_vehicle_config() {
     const float c_crit =
         2.0f * glm::sqrt(k * mass_per_wheel);
 
-    const float zeta = -0.9f;
+    const float zeta = 0.9f;
 
     const float c = zeta * c_crit;
 

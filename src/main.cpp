@@ -354,20 +354,6 @@ int main(void) {
 
     int count = 0;
 
-    // simple rigidbody
-    //auto cube = std::make_unique<Entity>(glm::vec3(1.0f, 1.0f, 1.0f), glm::quat(glm::vec3(45.0f)), glm::vec3(1.0f), true, "cube");
-    //auto polytope = buildConvexHull(vertices);
-    //auto mesh = std::make_unique<Mesh>();
-    //mesh->setModelPath("cube.obj");
-    //mesh->material.loadTexture("bricks.jpg");
-    //cube->addComponent(mesh);
-    //auto rigidbody = std::make_unique<Rigidbody>(polytope.get());
-    //cube->addComponent(polytope);
-    //cube->addComponent(rigidbody);
-    //auto sc1 = std::make_unique<SphereCollider>(1.0f);
-    //cube->addComponent(sc1);
-    //engine.scene->addEntity(cube);
-
     // cube1 is the ground
     auto cube1 = std::make_unique<Entity>(glm::vec3(1.0f, 15.0f, 1.0f), glm::quat(glm::vec3(0.0f)), glm::vec3(50.0f, 1.0f, 50.0f), true, "cube1");
     auto polytope1 = buildConvexHull(vertices);
@@ -384,35 +370,34 @@ int main(void) {
     engine.scene->addEntity(cube1);
     auto ground = engine.scene->entities.back().get();
 
+    // Create a vertical stack of cubes.
+    //int stackCount = 6;                                    // number of cubes in stack
+    //glm::vec3 stackOrigin = glm::vec3(1.0f, (float)(14 - stackCount), 1.0f); // origin of bottom cube
+    //glm::vec3 cubeSize = glm::vec3(1.0f, 1.0f, 1.0f);     // size of each cube
+    //float spacing = 0.0f;                                  // gap between cubes
+//
+    //for (int i = 0; i < stackCount; ++i) {
+    //    glm::vec3 pos = stackOrigin + glm::vec3(0.0f, i * (cubeSize.y + spacing), 0.0f);
+    //    auto block = std::make_unique<Entity>(pos, glm::quat(glm::vec3(0.0f)), cubeSize, true, (std::string("block_") + std::to_string(i)).c_str());
+    //    auto poly = buildConvexHull(vertices);
+    //    auto mesh = std::make_unique<Mesh>();
+    //    mesh->setModelPath("cube.obj");
+    //    mesh->material.loadTexture("bricks.jpg");
+    //    auto rb = std::make_unique<Rigidbody>(poly.get(), 1.0f);
+    //    rb->is_static = false;
+    //    auto sc = std::make_unique<SphereCollider>(1.0f);
+    //    block->addComponent(sc);
+    //    block->addComponent(poly);
+    //    block->addComponent(rb);
+    //    block->addComponent(mesh);
+    //    engine.scene->addEntity(block);
+    //}
+
     PointLight light;
     light.color = glm::vec3(1.0f);
     light.intensity = 1000.0f;
     light.position = glm::vec3(0.0f, 11.0f, 0.0f);
     engine.scene->addLight(light);
-
-    //struct WallDesc { glm::vec3 position; glm::vec3 scale; const char* name; };
-    //std::vector<WallDesc> wallDescriptions = {
-    //    {{6.5f, 13.0f, 1.0f}, {1.0f, 5.0f, 10.0f}, "wall_right"},
-    //    {{-4.5f, 13.0f, 1.0f}, {1.0f, 5.0f, 10.0f}, "wall_left"},
-    //    {{1.0f, 13.0f, 6.5f}, {10.0f, 5.0f, 1.0f}, "wall_front"},
-    //    {{1.0f, 13.0f, -4.5f}, {10.0f, 5.0f, 1.0f}, "wall_back"}
-    //};
-
-    //for (auto& desc : wallDescriptions) {
-    //    auto wall = std::make_unique<Entity>(desc.position, glm::quat(glm::vec3(0.0f)), desc.scale, true, desc.name);
-    //    auto wallMesh = std::make_unique<Mesh>();
-    //    wallMesh->setModelPath("cube.obj");
-    //    wallMesh->material.loadTexture("bricks.jpg");
-    //    auto wallPolytope = buildConvexHull(vertices);
-    //    auto wallRb = std::make_unique<Rigidbody>(wallPolytope.get());
-    //    wallRb->is_static = true;
-    //    auto wallSc = std::make_unique<SphereCollider>(1.0f);
-    //    wall->addComponent(wallSc);
-    //    wall->addComponent(wallPolytope);
-    //    wall->addComponent(wallRb);
-    //    wall->addComponent(wallMesh);
-    //    engine.scene->addEntity(wall);
-    //}
 
     auto cube2 = std::make_unique<Entity>(glm::vec3(0.0f, 0.0f, 0.0f), glm::quat(glm::vec3(0.0f)), glm::vec3(0.1f), true, "cube2");
     auto mesh2 = std::make_unique<Mesh>();
@@ -431,82 +416,6 @@ int main(void) {
             pwSOA.addBody(rb->mass, rb->is_static, e->transform.getPosition(), e->transform.getRotation(), rb->inertia_tensor, e->getComponent<Polytope>(), rb->tag);
         }
     }
-
-    // ── Rope parameters ──────────────────────────────────────────────────────────
-    const int   SEGMENT_COUNT   = 6;
-    const float SEGMENT_LENGTH  = 2.0f;
-    const float SEGMENT_MASS    = 1000.0f;
-    const glm::vec3 ROPE_START  = glm::vec3(0.f, 14.f, 0.f);
-
-    // ── Build segment meshes and rigidbodies ─────────────────────────────────────
-   //std::vector<RbHandle> ropeHandles;
-////
-   //for (int i = 0; i < SEGMENT_COUNT; ++i) {
-/////
-   //    glm::vec3 pos = ROPE_START + glm::vec3(0.f, -i * SEGMENT_LENGTH, 0.f);
-   //    bool isStatic = (i == 0);  // pin the top segment
-/////
-   //    auto seg = std::make_unique<Entity>(
-   //        pos,
-   //        glm::quat(glm::vec3(0.f)),
-   //        glm::vec3(1.f),
-   //        true,
-   //        "rope_seg_" + std::to_string(i)
-   //    );
-/////
-   //    // Geometry: a thin capsule-like box for each segment
-   //    std::vector<glm::vec3> segVerts;
-   //    LoadOBJMesh("cube.obj", segVerts, indices);
-   //    auto polytope = buildConvexHull(segVerts);
-/////
-   //    auto mesh = std::make_unique<Mesh>();
-   //    mesh->setModelPath("cube.obj");  // visually just a stretched cube
-   //    mesh->material.loadTexture("bricks.jpg");
-   //    seg->addComponent(mesh);
-/////
-   //    auto rb = std::make_unique<Rigidbody>(polytope.get(), SEGMENT_MASS,
-   //                                        "rope_seg_" + std::to_string(i),
-   //                                        isStatic);
-   //    seg->addComponent(polytope);
-   //    seg->addComponent(rb);
-/////
-   //    // Register in PhysicsWorldSoA
-   //    auto rbComp = seg->getComponent<Rigidbody>();
-   //    seg->rbID = pwSOA.warm.size();
-   //    RbHandle handle = pwSOA.addBody(
-   //        rbComp->mass,
-   //        rbComp->is_static,
-   //        pos,
-   //        seg->transform.getRotation(),
-   //        rbComp->inertia_tensor,
-   //        seg->getComponent<Polytope>(),
-   //        rbComp->tag
-   //    );
-   //    ropeHandles.push_back(handle);
-/////
-   //    engine.scene->addEntity(seg);
-   //}
-
-    // ── Connect segments with ball-and-socket joints ──────────────────────────────
-    // Anchor point is at the bottom of segment i and the top of segment i+1.
-    // In each segment's local space:
-    //   bottom = (0, -SEGMENT_LENGTH/2, 0)   <- where it connects to the next
-    //   top    = (0, +SEGMENT_LENGTH/2, 0)   <- where it connects to the previous
-    //for (int i = 0; i < SEGMENT_COUNT - 1; ++i) {
-//
-    //    BallSocketConstraint joint;
-    //    joint.rb_a = ropeHandles[i].idx;
-    //    joint.rb_b = ropeHandles[i + 1].idx;
-//
-    //    // Bottom of segment i, top of segment i+1
-    //    joint.anchor_a_local = glm::vec3(0.f, -SEGMENT_LENGTH * 0.5f, 0.f);
-    //    joint.anchor_b_local = glm::vec3(0.f,  SEGMENT_LENGTH * 0.5f, 0.f);
-//
-    //    joint.beta = 0.15f;   // slightly stiffer for a rope
-    //    joint.slop = 0.001f;
-//
-    //    pwSOA.constraints.emplace_back(joint);
-    //}
 
     // Spawn the player vehicle
     VehicleWheelEntities player_wheel_entities{};
@@ -555,8 +464,8 @@ int main(void) {
         update(pwSOA, engine.scene->entities, engine.deltaTime);
         vehicle_update_wheel_transforms(player_vehicle, player_wheel_entities);
 
-        auto gp = ground->transform.getPosition();
-        ground->transform.setPosition({pwSOA.warm[player_vehicle.chassis.idx].position.x, gp.y, pwSOA.warm[player_vehicle.chassis.idx].position.z});
+        //auto gp = ground->transform.getPosition();
+        //ground->transform.setPosition({pwSOA.warm[player_vehicle.chassis.idx].position.x, gp.y, pwSOA.warm[player_vehicle.chassis.idx].position.z});
 
         if(engine.isKeyPressed(GLFW_KEY_M)){
             count++;
@@ -579,8 +488,8 @@ int main(void) {
             auto cloneSc = std::make_unique<SphereCollider>(1.0f);
             cloneCube->addComponent(cloneSc);
             cloneCube->rbID = pwSOA.warm.size();
-            pwSOA.addBody(cloneRigidbody->mass, cloneRigidbody->is_static, cloneCube->transform.getPosition(), cloneCube->transform.getRotation(), cloneRigidbody->inertia_tensor, cloneCube->getComponent<Polytope>(), cloneRigidbody->tag);
             cloneCube->addComponent(clonePolytope);
+            pwSOA.addBody(cloneRigidbody->mass, cloneRigidbody->is_static, cloneCube->transform.getPosition(), cloneCube->transform.getRotation(), cloneRigidbody->inertia_tensor, cloneCube->getComponent<Polytope>(), cloneRigidbody->tag);
             cloneCube->addComponent(cloneRigidbody);
             engine.scene->addEntity(cloneCube);
         }
